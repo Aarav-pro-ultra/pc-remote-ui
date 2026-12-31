@@ -671,6 +671,8 @@
     let inputHistIdx = -1;
     let screenshotBlobCache = {};
     let lastSyncReport = null;
+    let pollIntervalMs = 0;
+    let lastHeadEtag = null;
 
     let navStack = [];
     let renderedItems = [];
@@ -942,14 +944,33 @@
     }
 
     function ensureAutoPoll() {
-      const pending = (actionsData.queue || []).length > 0 || Boolean(waitingForPullPath);
-      if (pending && !pollTimer) {
-        pollTimer = setInterval(() => {
-          pollStatusAndRefresh().catch(() => {});
-        }, 12000);
-      } else if (!pending && pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
+      const q = actionsData.queue || [];
+      const hasPendingCli = q.some((it) => it.type === "custom_cli" || it.type === "command");
+      const pending = q.length > 0 || Boolean(waitingForPullPath);
+      const desiredMs = hasPendingCli ? 2000 : (pending ? 6000 : 0);
+
+      if (desiredMs === 0) {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; pollIntervalMs = 0; }
+        return;
+      }
+      if (pollTimer && pollIntervalMs === desiredMs) return;
+      if (pollTimer) clearInterval(pollTimer);
+      pollIntervalMs = desiredMs;
+      pollTimer = setInterval(() => {
+        pollIfChanged().catch(() => {});
+      }, desiredMs);
+    }
+
+    async function pollIfChanged() {
+      const cfg = getCfg();
+      if (!cfg?.token) return;
+      const headers = { "Cache-Control": "no-cache" };
+      if (lastHeadEtag) headers["If-None-Match"] = lastHeadEtag;
+      const res = await ghFetch(`${ghBase(cfg)}/git/ref/heads/${encodeURIComponent(cfg.branch)}`, { headers });
+      if (res.status === 304) return; // Zero rate-limit cost; nothing changed yet
+      if (res.ok) {
+        lastHeadEtag = res.headers.get("ETag") || lastHeadEtag;
+        await pollStatusAndRefresh();
       }
     }
 
@@ -977,7 +998,7 @@
       if (currentView === "commands") await renderTerminal();
       if (prevCount > 0 && (actionsData.queue || []).length < prevCount) {
         await loadTreeOnly();
-        toast("PC finished syncing — updated!", "ok", 3500);
+        toast("PC finished syncing — updated!", "ok", 2500);
       }
       if (waitingForPullPath) {
         const entry = pulledIndex.files?.[waitingForPullPath.toLowerCase()];
@@ -1608,7 +1629,7 @@
             <div class="term-prompt">&gt; ${escapeHtml(p.command)}</div>
             <div class="term-meta">${escapeHtml(fmtTime(p.created_at))} <span class="badge pending">pending</span></div>
           </div>
-          <pre class="term-out">Queued — runs within ~30s if your PC is on, or as soon as it boots...</pre>
+          <pre class="term-out">Sent — runs in ~2–3s if your PC is on, or as soon as it boots if it's off.</pre>
         </div>`).join("");
 
       box.innerHTML = html;
@@ -1843,9 +1864,10 @@
       inputHistIdx = inputHistory.length;
       $("cmdInput").value = "";
       try {
+        lastHeadEtag = null;
         await enqueueAction(
           { type: "custom_cli", command: cmd },
-          "Command queued — runs within ~30s if PC is on, or on next boot"
+          "Sent — runs in ~2–3s if your PC is on, or as soon as it boots if it's off."
         );
         await renderTerminal();
       } catch (err) { toast(err.message, "err"); }
