@@ -271,8 +271,24 @@
       box-shadow: var(--shadow);
     }
     .term-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
       padding: 10px 14px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+    }
+    .console-select {
+      padding: 4px 8px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.78rem; font-weight: 600;
+    }
+    .src-badge {
+      display: inline-block; font-size: 0.65rem; font-weight: 700; padding: 2px 6px; border-radius: 999px;
+      text-transform: uppercase; letter-spacing: .03em;
+    }
+    .src-badge.gemini { background: rgba(139,92,246,.22); color: #ddd6fe; border: 1px solid rgba(167,139,250,.55); }
+    .src-badge.error { background: rgba(239,68,68,.2); color: #fca5a5; border: 1px solid var(--err); }
+    .src-badge.direct { background: rgba(56,189,248,.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,.4); }
+    .src-badge.local { background: rgba(148,163,184,.16); color: #cbd5e1; border: 1px solid var(--border); }
+    .term-reply {
+      font-family: system-ui, -apple-system, sans-serif; font-size: 0.86rem; color: var(--text);
+      margin-bottom: 6px; line-height: 1.4;
     }
     .term-title { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 0.94rem; }
     .term-actions { display: flex; align-items: center; gap: 6px; }
@@ -331,21 +347,6 @@
       font-size: 0.74rem; color: #ddd6fe; background: rgba(139, 92, 246, 0.16);
       border: 1px solid rgba(139, 92, 246, 0.4); word-break: break-word;
     }
-    .badge.partial {
-      background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid #f59e0b;
-    }
-    .term-breakdown { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
-    .term-section {
-      border-radius: 8px; padding: 6px 9px; font-size: 0.78rem; line-height: 1.4;
-      border: 1px solid #242d3d; background: #0e141f;
-    }
-    .term-section.done { border-color: rgba(34, 197, 94, 0.4); background: rgba(34, 197, 94, 0.07); }
-    .term-section.notdone { border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08); }
-    .term-section-title { font-weight: 700; margin-bottom: 3px; font-size: 0.73rem; letter-spacing: .03em; text-transform: uppercase; }
-    .term-section.done .term-section-title { color: #86efac; }
-    .term-section.notdone .term-section-title { color: #fcd34d; }
-    .term-section ul { margin: 0; padding-left: 16px; }
-    .term-section li { word-break: break-word; }
     .ai-pill {
       display: inline-flex; align-items: center; gap: 4px; padding: 7px 10px;
       border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
@@ -454,10 +455,12 @@
             <div class="term-head">
               <div class="term-title">
                 <span style="color:var(--ok);font-family:ui-monospace,monospace;">&gt;_</span>
-                <span>Command Prompt</span>
+                <select class="console-select" id="consoleSelect" aria-label="Console session"></select>
                 <span class="pending-badge hidden" id="termPendingBadge"><span class="pulse"></span><span id="termPendingCount">0</span></span>
               </div>
               <div class="term-actions">
+                <button class="pill-btn active" id="newConsoleBtn" title="Start a new isolated console">+ New Console</button>
+                <button class="pill-btn" id="resetConsoleBtn" title="Clear AI memory for this console">Clear</button>
                 <button class="pill-btn" id="termRefreshBtn" title="Refresh history">Refresh</button>
                 <button class="help-icon-btn" id="openHelpBtn" title="Command Reference">?</button>
               </div>
@@ -700,7 +703,18 @@
     let inputHistIdx = -1;
     let screenshotBlobCache = {};
     const AI_MODE_KEY = "pc_drive_ai_mode_v1";
+    const CONSOLES_KEY = "pc_drive_consoles_v1";
+    const ACTIVE_CONSOLE_KEY = "pc_drive_active_console_v1";
     let aiMode = localStorage.getItem(AI_MODE_KEY) !== "false";
+    let consolesList = (() => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(CONSOLES_KEY) || "null");
+        if (Array.isArray(saved) && saved.length) return saved;
+      } catch {}
+      return [{ id: "default", name: "Console 1", clearedAt: 0 }];
+    })();
+    let activeSessionId = localStorage.getItem(ACTIVE_CONSOLE_KEY) || "default";
+    if (!consolesList.some((c) => c.id === activeSessionId)) activeSessionId = consolesList[0].id;
     let lastSyncReport = null;
     let pollIntervalMs = 0;
     let lastHeadEtag = null;
@@ -991,52 +1005,36 @@
     let lastRenderedSyncTs = "";
     let pollIntervalTimer = null;
     let pollStopTimeMs = 0;
-    let pollBurstStartMs = 0;
 
     function stopAutoPoll() {
       if (pollIntervalTimer) {
-        clearTimeout(pollIntervalTimer);
+        clearInterval(pollIntervalTimer);
         pollIntervalTimer = null;
       }
       pollStopTimeMs = 0;
     }
 
-    function scheduleNextPoll() {
-      if (pollIntervalTimer) clearTimeout(pollIntervalTimer);
-      const now = Date.now();
-      const stillWaiting =
-        pendingCommandIds.size > 0 ||
-        (actionsData.queue || []).length > 0 ||
-        Boolean(waitingForPullPath);
-      if (now >= pollStopTimeMs || !stillWaiting) {
-        stopAutoPoll();
-        return;
-      }
-      // 1s fast-poll burst for the first 15s after sending a command, then 2s up to 60s
-      const elapsed = now - pollBurstStartMs;
-      const delayMs = elapsed < 15000 ? 1000 : 2000;
-      pollIntervalTimer = setTimeout(async () => {
-        if (!pollInFlight) {
-          pollInFlight = true;
-          try {
-            await refreshCommandOutput({ forceRender: false });
-          } catch {
-            // Transient error — keep polling until deadline or completion
-          } finally {
-            pollInFlight = false;
-          }
+    function startAutoPoll(durationMs = 60000) {
+      pollStopTimeMs = Math.max(pollStopTimeMs, Date.now() + durationMs);
+      if (pollIntervalTimer) return;
+      pollIntervalTimer = setInterval(async () => {
+        if (pollInFlight) return;
+        pollInFlight = true;
+        try {
+          await refreshCommandOutput({ forceRender: false });
+        } catch {
+          // Transient error — keep polling until deadline or completion
+        } finally {
+          pollInFlight = false;
         }
-        scheduleNextPoll();
-      }, delayMs);
-    }
-
-    function startAutoPoll(durationMs = 60000, { resetBurst = false } = {}) {
-      const now = Date.now();
-      if (resetBurst || !pollBurstStartMs || !pollIntervalTimer) {
-        pollBurstStartMs = now;
-      }
-      pollStopTimeMs = Math.max(pollStopTimeMs, now + durationMs);
-      scheduleNextPoll();
+        const stillWaiting =
+          pendingCommandIds.size > 0 ||
+          (actionsData.queue || []).length > 0 ||
+          Boolean(waitingForPullPath);
+        if (Date.now() >= pollStopTimeMs || !stillWaiting) {
+          stopAutoPoll();
+        }
+      }, 2000);
     }
 
     function ensureAutoPoll() {
@@ -1726,15 +1724,48 @@
       return screenshotBlobCache[path];
     }
 
+    function saveConsolesState() {
+      localStorage.setItem(CONSOLES_KEY, JSON.stringify(consolesList));
+      localStorage.setItem(ACTIVE_CONSOLE_KEY, activeSessionId);
+    }
+
+    function getActiveConsole() {
+      return consolesList.find((c) => c.id === activeSessionId) || consolesList[0];
+    }
+
+    function renderConsoleSelect() {
+      const sel = $("consoleSelect");
+      if (!sel) return;
+      sel.innerHTML = consolesList.map((c) =>
+        `<option value="${escapeHtml(c.id)}" ${c.id === activeSessionId ? "selected" : ""}>${escapeHtml(c.name)}</option>`
+      ).join("");
+    }
+    renderConsoleSelect();
+
     async function renderTerminal() {
       const mySeq = ++termRenderSeq;
       const box = $("termHistory");
-      const pendingItems = (actionsData.queue || []).filter((q) => q.type === "custom_cli" || q.type === "command");
-      const entries = [...cmdHistoryEntries].slice(-40);
+      const activeCon = getActiveConsole();
+      const clearedAt = activeCon?.clearedAt || 0;
+      const matchSid = (obj) => {
+        const sid = obj?.session_id || "default";
+        return sid === activeSessionId;
+      };
+      const pendingItems = (actionsData.queue || []).filter(
+        (q) => (q.type === "custom_cli" || q.type === "command") && matchSid(q)
+      );
+      const entries = cmdHistoryEntries
+        .filter((e) => {
+          if (!matchSid(e)) return false;
+          if (clearedAt && e.executed_at && new Date(e.executed_at).getTime() < clearedAt) return false;
+          return true;
+        })
+        .slice(-40);
 
       if (!entries.length && !pendingItems.length) {
         box.innerHTML = `<div class="muted" style="font-family:system-ui,sans-serif;text-align:center;padding:28px 10px;">
-          Ready. Type a command below or tap <strong>?</strong> for examples.
+          <strong>${escapeHtml(activeCon?.name || "Console")}</strong> ready — isolated AI memory.<br/>
+          Ask anything naturally or tap <strong>?</strong> for examples.
         </div>`;
         return;
       }
@@ -1745,45 +1776,51 @@
         catch { return ""; }
       };
 
-      let html = entries.map((e, i) => {
+      const renderSourceBadge = (e) => {
+        const src = String(e.ai_source || "").toLowerCase();
+        if (src === "gemini" || src === "openrouter") {
+          return `<span class="src-badge gemini">✨ ${escapeHtml(src === "gemini" ? "Gemini" : "AI")}</span>`;
+        }
+        if (src.includes("error") || e.status === "error") {
+          return `<span class="src-badge error">⚠ Error</span>`;
+        }
+        if (src === "local") {
+          return `<span class="src-badge local">Local</span>`;
+        }
+        return `<span class="src-badge direct">Direct</span>`;
+      };
+
+      let html = entries.map((e) => {
         const isErr = e.status === "error";
-        const isPartial = e.status === "partial";
         const badge = isErr
           ? `<span class="badge" style="background:rgba(239,68,68,.2);color:#fca5a5;border:1px solid var(--err);">error</span>`
-          : isPartial
-          ? `<span class="badge partial">partial</span>`
           : `<span class="badge pulled">ok</span>`;
+        const srcBadge = renderSourceBadge(e);
+        const replyHtml = e.reply
+          ? `<div class="term-reply">${escapeHtml(e.reply)}</div>`
+          : "";
+        const planHtml = e.plan
+          ? `<div class="term-plan">⚡ ${escapeHtml(e.plan)}</div>`
+          : "";
+        const bodyText = e.reply
+          ? String(e.output || "").replace(e.reply, "").trim()
+          : (e.output || "");
+        const outHtml = bodyText
+          ? `<pre class="term-out ${isErr ? "err" : ""}">${escapeHtml(bodyText)}</pre>`
+          : "";
         const shotHtml = e.screenshot_path
           ? `<div class="shot-slot" data-shot-path="${escapeHtml(e.screenshot_path)}" data-shot-sha="${escapeHtml(e.screenshot_sha || "")}">
                <div class="muted" style="font-size:0.75rem;margin-top:6px;">Loading screenshot...</div>
              </div>`
           : "";
-        const planHtml = e.plan
-          ? `<div class="term-plan">🤖 Plan: ${escapeHtml(e.plan)}</div>`
-          : "";
-        const doneList = Array.isArray(e.done) ? e.done : [];
-        const notDoneList = Array.isArray(e.not_done) ? e.not_done : [];
-        let bodyHtml = "";
-        if (doneList.length || notDoneList.length) {
-          const aiErrMatch = (e.output || "").match(/^\[AI ERROR\].*$/m);
-          const aiErrHtml = aiErrMatch ? `<pre class="term-out err" style="margin-bottom:5px;">${escapeHtml(aiErrMatch[0])}</pre>` : "";
-          const doneHtml = doneList.length
-            ? `<div class="term-section done"><div class="term-section-title">Done (${doneList.length})</div><ul>${doneList.map((d) => `<li>${escapeHtml(d)}</li>`).join("")}</ul></div>`
-            : "";
-          const ndHtml = notDoneList.length
-            ? `<div class="term-section notdone"><div class="term-section-title">Could not do / Skipped (${notDoneList.length})</div><ul>${notDoneList.map((nd) => `<li>${escapeHtml(nd)}</li>`).join("")}</ul></div>`
-            : "";
-          bodyHtml = `${aiErrHtml}<div class="term-breakdown">${doneHtml}${ndHtml}</div>`;
-        } else {
-          bodyHtml = `<pre class="term-out ${isErr ? "err" : ""}">${escapeHtml(e.output || "")}</pre>`;
-        }
         return `<div class="term-entry">
           <div class="term-entry-top">
             <div class="term-prompt">&gt; ${escapeHtml(e.command)}</div>
-            <div class="term-meta">${escapeHtml(fmtTime(e.executed_at))} ${badge}</div>
+            <div class="term-meta">${escapeHtml(fmtTime(e.executed_at))} ${srcBadge} ${badge}</div>
           </div>
+          ${replyHtml}
           ${planHtml}
-          ${bodyHtml}
+          ${outHtml}
           ${shotHtml}
         </div>`;
       }).join("");
@@ -2033,6 +2070,37 @@
       toast(aiMode ? "✨ AI natural-language mode ON" : "Direct command mode ON", "info", 2000);
     };
 
+    $("consoleSelect").onchange = async () => {
+      activeSessionId = $("consoleSelect").value;
+      saveConsolesState();
+      await renderTerminal();
+    };
+    $("newConsoleBtn").onclick = async () => {
+      const nextNum = consolesList.length + 1;
+      const newId = `console-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      consolesList.push({ id: newId, name: `Console ${nextNum}`, clearedAt: Date.now() });
+      activeSessionId = newId;
+      saveConsolesState();
+      renderConsoleSelect();
+      await renderTerminal();
+      toast(`Created Console ${nextNum} (fresh isolated AI memory).`, "ok", 2500);
+      $("cmdInput").focus();
+    };
+    $("resetConsoleBtn").onclick = async () => {
+      const con = getActiveConsole();
+      if (con) con.clearedAt = Date.now();
+      saveConsolesState();
+      try {
+        const queuedItem = await enqueueAction(
+          { type: "custom_cli", command: "reset_ai", ai_mode: false, session_id: activeSessionId },
+          "Clearing console memory on PC..."
+        );
+        if (queuedItem?.id) pendingCommandIds.add(queuedItem.id);
+        await renderTerminal();
+        startAutoPoll(60000);
+      } catch (err) { toast(err.message, "err"); }
+    };
+
     async function submitCliCommand(raw) {
       const cmd = raw.trim();
       if (!cmd) return;
@@ -2043,7 +2111,7 @@
         lastHeadEtag = null;
         lastHeadSha = null;
         const queuedItem = await enqueueAction(
-          { type: "custom_cli", command: cmd, ai_mode: aiMode },
+          { type: "custom_cli", command: cmd, ai_mode: aiMode, session_id: activeSessionId },
           "Sent — runs in ~2–3s if your PC is on, or as soon as it boots if it's off."
         );
         if (queuedItem?.id) {
@@ -2051,7 +2119,7 @@
         }
         updatePendingUI();
         await renderTerminal();
-        startAutoPoll(60000, { resetBurst: true });
+        startAutoPoll(60000);
       } catch (err) { toast(err.message, "err"); }
     }
 
