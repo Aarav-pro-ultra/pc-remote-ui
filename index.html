@@ -396,6 +396,35 @@
       display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
       padding: 10px 14px; background: var(--surface-2); border-top: 1px solid var(--border);
     }
+    .live-split {
+      display: grid; grid-template-columns: 1fr; gap: 12px; align-items: stretch;
+    }
+    .live-split.with-console {
+      grid-template-columns: minmax(0, 65%) minmax(0, 35%);
+    }
+    .live-console-dock {
+      display: none; min-width: 0;
+    }
+    .live-split.with-console .live-console-dock {
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .live-console-dock .term-shell {
+      height: 100%; min-height: 360px; max-height: calc(100vh - 108px);
+    }
+    @media (max-width: 780px) {
+      .live-split.with-console {
+        grid-template-columns: 1fr;
+      }
+      .live-split.with-console .live-stage {
+        max-height: 42vh; min-height: 32vh;
+      }
+      .live-split.with-console .live-stage img {
+        max-height: 42vh;
+      }
+      .live-console-dock .term-shell {
+        height: 44vh; min-height: 260px; max-height: 52vh;
+      }
+    }
 
     .hidden { display: none !important; }
 
@@ -485,7 +514,7 @@
 
         <!-- COMMAND PROMPT VIEW -->
         <section id="view-commands" class="hidden">
-          <div class="term-shell">
+          <div class="term-shell" id="termShell">
             <div class="term-head">
               <div class="term-title">
                 <span style="color:var(--ok);font-family:ui-monospace,monospace;">&gt;_</span>
@@ -525,36 +554,40 @@
 
         <!-- LIVE VIEW -->
         <section id="view-live" class="hidden">
-          <div class="live-shell">
-            <div class="live-head">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="font-weight:700;font-size:0.95rem;">Live View</span>
-                <span class="live-badge" id="liveBadge"><span class="live-dot"></span><span id="liveBadgeText">IDLE</span></span>
+          <div class="live-split" id="liveSplit">
+            <div class="live-shell">
+              <div class="live-head">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span style="font-weight:700;font-size:0.95rem;">Live View</span>
+                  <span class="live-badge" id="liveBadge"><span class="live-dot"></span><span id="liveBadgeText">IDLE</span></span>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button class="pill-btn" id="liveConsoleBtn" title="Toggle built-in AI Console">Console</button>
+                  <button class="pill-btn active" id="liveToggleBtn">Stop</button>
+                  <button class="pill-btn" id="liveFullBtn">Fullscreen</button>
+                </div>
               </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button class="pill-btn active" id="liveToggleBtn">Stop</button>
-                <button class="pill-btn" id="liveFullBtn">Fullscreen</button>
+              <div class="live-stage" id="liveStage">
+                <div class="live-placeholder" id="livePlaceholder">Waiting for PC to start tunnel...</div>
+                <img id="liveImg" class="hidden" alt="PC Live Screen" />
+              </div>
+              <div class="live-controls">
+                <label style="font-size:0.76rem;color:var(--muted);">FPS</label>
+                <select class="console-select" id="liveFpsSel">
+                  <option value="5">5 FPS</option>
+                  <option value="10" selected>10 FPS</option>
+                  <option value="15">15 FPS</option>
+                </select>
+                <label style="font-size:0.76rem;color:var(--muted);">Quality</label>
+                <select class="console-select" id="liveQualitySel">
+                  <option value="low">Low (854px)</option>
+                  <option value="med" selected>Med (1280px)</option>
+                  <option value="high">High (1600px)</option>
+                </select>
+                <span class="muted" style="font-size:0.75rem;margin-left:auto;">Direct HTTPS • Cursor On</span>
               </div>
             </div>
-            <div class="live-stage" id="liveStage">
-              <div class="live-placeholder" id="livePlaceholder">Waiting for PC to start tunnel...</div>
-              <img id="liveImg" class="hidden" alt="PC Live Screen" />
-            </div>
-            <div class="live-controls">
-              <label style="font-size:0.76rem;color:var(--muted);">FPS</label>
-              <select class="console-select" id="liveFpsSel">
-                <option value="5">5 FPS</option>
-                <option value="10" selected>10 FPS</option>
-                <option value="15">15 FPS</option>
-              </select>
-              <label style="font-size:0.76rem;color:var(--muted);">Quality</label>
-              <select class="console-select" id="liveQualitySel">
-                <option value="low">Low (854px)</option>
-                <option value="med" selected>Med (1280px)</option>
-                <option value="high">High (1600px)</option>
-              </select>
-              <span class="muted" style="font-size:0.75rem;margin-left:auto;">Direct MJPEG • Cloudflare Quick Tunnel</span>
-            </div>
+            <div class="live-console-dock" id="liveConsoleDock"></div>
           </div>
         </section>
 
@@ -1163,14 +1196,14 @@
           lastSyncReport = parsedSync;
           updateHeartbeat(lastSyncReport);
           $("logOutput").textContent = sRes.content;
-          if (currentView === "commands") needsTermRender = true;
+          if (isTerminalVisible()) needsTermRender = true;
         }
       }
 
       const queueDropped = prevQueueCount > 0 && (actionsData.queue || []).length < prevQueueCount;
       updatePendingUI();
 
-      if (needsTermRender && currentView === "commands") {
+      if (needsTermRender && isTerminalVisible()) {
         await renderTerminal();
         const box = $("termHistory");
         if (box) box.scrollTop = box.scrollHeight;
@@ -1662,6 +1695,29 @@
       if (id === "viewerModal") clearViewerBlob();
     }
 
+    let liveConsoleOpen = false;
+
+    function isTerminalVisible() {
+      return currentView === "commands" || (currentView === "live" && liveConsoleOpen);
+    }
+
+    function dockTerminal(toLive) {
+      const shell = $("termShell");
+      if (!shell) return;
+      const target = toLive ? $("liveConsoleDock") : $("view-commands");
+      if (target && shell.parentElement !== target) {
+        target.appendChild(shell);
+      }
+      $("liveSplit")?.classList.toggle("with-console", Boolean(toLive));
+      $("liveConsoleBtn")?.classList.toggle("active", Boolean(toLive));
+      if (toLive) {
+        renderTerminal().then(() => {
+          const box = $("termHistory");
+          if (box) box.scrollTop = box.scrollHeight;
+        }).catch(() => {});
+      }
+    }
+
     function switchView(name) {
       if (currentView === "live" && name !== "live") {
         stopLiveView({ sendOff: true });
@@ -1672,8 +1728,14 @@
       $("fabBtn").classList.toggle("hidden", name !== "drive");
       $("fabMenu").classList.add("hidden");
       closeSidebar();
-      if (name === "commands") loadCommands().catch((e) => toast(e.message, "err"));
-      if (name === "live") startLiveView().catch((e) => toast(e.message, "err"));
+      if (name === "commands") {
+        dockTerminal(false);
+        loadCommands().catch((e) => toast(e.message, "err"));
+      }
+      if (name === "live") {
+        dockTerminal(liveConsoleOpen);
+        startLiveView().catch((e) => toast(e.message, "err"));
+      }
       if (name === "log") refreshCommandOutput({ forceRender: true }).catch((e) => toast(e.message, "err"));
       renderSidebarRoots();
     }
@@ -2492,6 +2554,15 @@
       }
     }
 
+    $("liveConsoleBtn").onclick = () => {
+      liveConsoleOpen = !liveConsoleOpen;
+      dockTerminal(liveConsoleOpen);
+      if (liveConsoleOpen) {
+        // Load latest history WITHOUT touching/restarting the live tunnel or heartbeat!
+        refreshCommandOutput({ forceRender: true }).catch(() => {});
+        ensureAutoPoll();
+      }
+    };
     $("liveToggleBtn").onclick = () => {
       if (liveActive) stopLiveView({ sendOff: true });
       else startLiveView().catch((e) => toast(e.message, "err"));
