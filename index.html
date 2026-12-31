@@ -541,19 +541,19 @@
               <img id="liveImg" class="hidden" alt="PC Live Screen" />
             </div>
             <div class="live-controls">
-              <label style="font-size:0.76rem;color:var(--muted);">Interval</label>
-              <select class="console-select" id="liveIntervalSel">
-                <option value="2">2s</option>
-                <option value="3" selected>3s</option>
-                <option value="5">5s</option>
+              <label style="font-size:0.76rem;color:var(--muted);">FPS</label>
+              <select class="console-select" id="liveFpsSel">
+                <option value="5">5 FPS</option>
+                <option value="10" selected>10 FPS</option>
+                <option value="15">15 FPS</option>
               </select>
               <label style="font-size:0.76rem;color:var(--muted);">Quality</label>
               <select class="console-select" id="liveQualitySel">
-                <option value="low">Low (960px)</option>
+                <option value="low">Low (854px)</option>
                 <option value="med" selected>Med (1280px)</option>
                 <option value="high">High (1600px)</option>
               </select>
-              <span class="muted" style="font-size:0.75rem;margin-left:auto;">Zero idle overhead • Orphan branch (1 commit)</span>
+              <span class="muted" style="font-size:0.75rem;margin-left:auto;">Direct MJPEG • Cloudflare Quick Tunnel</span>
             </div>
           </div>
         </section>
@@ -2273,41 +2273,33 @@
       toast("Token wiped from this browser.", "info");
     };
 
-    // ── On-Demand Live View (only active while Live View tab is open & visible) ──
+    // ── On-Demand Real-Time MJPEG Live View (Cloudflare Quick Tunnel) ──────────
     let liveActive = false;
-    let liveFrameTimer = null;
+    let liveMetaPollTimer = null;
     let liveHeartbeatTimer = null;
-    let liveFrameInFlight = false;
-    let liveCurrentUrl = null;
-    let liveLastMeta = null;
-    let liveAgeTimer = null;
+    let liveRequestedAt = 0;
+    let liveTunnelBase = "";
+    let liveTunnelToken = "";
 
-    function updateLiveBadge() {
+    function setLiveBadge(text, isOn = false) {
       const badge = $("liveBadge");
       const txt = $("liveBadgeText");
       if (!badge || !txt) return;
-      badge.classList.toggle("on", liveActive);
-      if (!liveActive) {
-        txt.textContent = "PAUSED";
-        return;
-      }
-      if (!liveLastMeta?.ts) {
-        txt.textContent = "CONNECTING…";
-        return;
-      }
-      const age = Math.max(0, (Date.now() / 1000) - Number(liveLastMeta.ts)).toFixed(1);
-      txt.textContent = `LIVE · ${age}s ago · ${liveLastMeta.kb || 0} KB`;
+      badge.classList.toggle("on", isOn);
+      txt.textContent = text;
     }
 
     async function writeLiveControl(active, keepalive = false) {
       const cfg = getCfg();
       if (!cfg?.token) return;
-      const interval = Number($("liveIntervalSel")?.value || 3);
+      const fps = Number($("liveFpsSel")?.value || 10);
       const quality = $("liveQualitySel")?.value || "med";
+      const nowSec = Math.floor(Date.now() / 1000);
       const payload = {
         active: Boolean(active),
-        until: active ? Math.floor(Date.now() / 1000) + 35 : 0,
-        interval,
+        until: active ? nowSec + 45 : 0,
+        requested_at: liveRequestedAt || nowSec,
+        fps,
         quality
       };
       const contentB64 = utf8ToBase64(JSON.stringify(payload) + "\n");
@@ -2335,96 +2327,89 @@
       }).catch(() => {});
     }
 
-    async function fetchNextLiveFrame() {
-      if (!liveActive || liveFrameInFlight) return;
-      liveFrameInFlight = true;
+    async function pollLiveTunnelMeta() {
+      if (!liveActive) return;
       try {
         const cfg = getCfg();
         if (!cfg?.token) return;
-        const t = Date.now();
-        const [fRes, mRes] = await Promise.all([
-          ghFetch(`${ghBase(cfg)}/contents/live_frame.jpg?ref=live-stream&t=${t}`),
-          ghFetch(`${ghBase(cfg)}/contents/live_meta.json?ref=live-stream&t=${t}`)
-        ]);
-        if (!fRes.ok || !liveActive) return;
-        const fData = await fRes.json();
-        let bytes = null;
-        if (fData.content && fData.encoding === "base64") {
-          bytes = base64ToUint8(fData.content);
-        } else if (fData.sha) {
-          const bRes = await ghFetch(`${ghBase(cfg)}/git/blobs/${fData.sha}?t=${t}`);
-          if (bRes.ok) bytes = base64ToUint8((await bRes.json()).content);
-        }
-        if (!bytes || !liveActive) return;
-
-        if (mRes.ok) {
-          const mData = await mRes.json();
-          if (mData.content && mData.encoding === "base64") {
-            liveLastMeta = JSON.parse(new TextDecoder().decode(base64ToUint8(mData.content)));
-          }
-        }
-
-        const nextUrl = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
-        // Offscreen preload prevents white-screen flicker
-        const loader = new Image();
-        loader.onload = () => {
-          if (!liveActive) { URL.revokeObjectURL(nextUrl); return; }
+        const mRes = await ghFetch(`${ghBase(cfg)}/contents/live_meta.json?ref=live-stream&t=${Date.now()}`);
+        if (!mRes.ok || !liveActive) return;
+        const mData = await mRes.json();
+        if (!mData.content || mData.encoding !== "base64") return;
+        const meta = JSON.parse(new TextDecoder().decode(base64ToUint8(mData.content)));
+        if (meta.mode === "tunnel" && meta.stream_url && Number(meta.session_ts || 0) >= (liveRequestedAt - 2)) {
+          if (liveMetaPollTimer) { clearInterval(liveMetaPollTimer); liveMetaPollTimer = null; }
+          liveTunnelBase = meta.base_url || "";
+          liveTunnelToken = meta.token || "";
           const img = $("liveImg");
-          img.src = nextUrl;
+          img.onload = () => {
+            if (!liveActive) return;
+            img.classList.remove("hidden");
+            $("livePlaceholder").classList.add("hidden");
+          };
+          img.src = meta.stream_url;
           img.classList.remove("hidden");
           $("livePlaceholder").classList.add("hidden");
-          if (liveCurrentUrl) URL.revokeObjectURL(liveCurrentUrl);
-          liveCurrentUrl = nextUrl;
-          updateLiveBadge();
-        };
-        loader.onerror = () => URL.revokeObjectURL(nextUrl);
-        loader.src = nextUrl;
+          setLiveBadge("LIVE · Direct Tunnel", true);
+        }
       } catch {
-        // Silent retry on next interval
-      } finally {
-        liveFrameInFlight = false;
+        // Retry on next 1s tick
       }
     }
 
-    function restartLiveFrameTimer() {
-      if (liveFrameTimer) clearInterval(liveFrameTimer);
-      if (!liveActive) return;
-      const ms = Math.max(2, Number($("liveIntervalSel")?.value || 3)) * 1000;
-      liveFrameTimer = setInterval(fetchNextLiveFrame, ms);
+    async function updateLiveTunnelConfig() {
+      const fps = Number($("liveFpsSel")?.value || 10);
+      const quality = $("liveQualitySel")?.value || "med";
+      if (liveTunnelBase && liveTunnelToken) {
+        fetch(`${liveTunnelBase}/config?token=${encodeURIComponent(liveTunnelToken)}&fps=${fps}&quality=${encodeURIComponent(quality)}`, {
+          cache: "no-store"
+        }).catch(() => {});
+      }
+      if (liveActive) writeLiveControl(true);
     }
 
     async function startLiveView() {
       if (!getCfg()?.token) { toast("Configure GitHub in Settings first.", "err"); return; }
       liveActive = true;
+      liveRequestedAt = Date.now() / 1000;
+      liveTunnelBase = "";
+      liveTunnelToken = "";
+      $("liveImg").src = "";
+      $("liveImg").classList.add("hidden");
+      $("livePlaceholder").classList.remove("hidden");
+      $("livePlaceholder").textContent = "Starting live tunnel...";
       $("liveToggleBtn").textContent = "Stop";
       $("liveToggleBtn").classList.add("active");
-      $("livePlaceholder").textContent = "Starting on-demand stream from your PC...";
-      updateLiveBadge();
+      setLiveBadge("CONNECTING…", false);
 
       await writeLiveControl(true);
-      restartLiveFrameTimer();
-      fetchNextLiveFrame();
+
+      if (liveMetaPollTimer) clearInterval(liveMetaPollTimer);
+      liveMetaPollTimer = setInterval(pollLiveTunnelMeta, 1000);
+      pollLiveTunnelMeta();
 
       if (liveHeartbeatTimer) clearInterval(liveHeartbeatTimer);
       liveHeartbeatTimer = setInterval(() => {
         if (liveActive && !document.hidden && currentView === "live") {
           writeLiveControl(true);
         }
-      }, 15000);
-
-      if (liveAgeTimer) clearInterval(liveAgeTimer);
-      liveAgeTimer = setInterval(updateLiveBadge, 1000);
+      }, 20000);
     }
 
     function stopLiveView({ sendOff = true } = {}) {
       const wasActive = liveActive;
       liveActive = false;
-      if (liveFrameTimer) { clearInterval(liveFrameTimer); liveFrameTimer = null; }
+      liveTunnelBase = "";
+      liveTunnelToken = "";
+      if (liveMetaPollTimer) { clearInterval(liveMetaPollTimer); liveMetaPollTimer = null; }
       if (liveHeartbeatTimer) { clearInterval(liveHeartbeatTimer); liveHeartbeatTimer = null; }
-      if (liveAgeTimer) { clearInterval(liveAgeTimer); liveAgeTimer = null; }
+      const img = $("liveImg");
+      if (img) { img.src = ""; img.classList.add("hidden"); }
+      $("livePlaceholder").classList.remove("hidden");
+      $("livePlaceholder").textContent = "Stream stopped. Tap Start to reconnect.";
       $("liveToggleBtn").textContent = "Start";
       $("liveToggleBtn").classList.remove("active");
-      updateLiveBadge();
+      setLiveBadge("PAUSED", false);
       if (sendOff && wasActive) {
         writeLiveControl(false, true);
       }
@@ -2434,12 +2419,8 @@
       if (liveActive) stopLiveView({ sendOff: true });
       else startLiveView().catch((e) => toast(e.message, "err"));
     };
-    $("liveIntervalSel").onchange = () => {
-      if (liveActive) { writeLiveControl(true); restartLiveFrameTimer(); }
-    };
-    $("liveQualitySel").onchange = () => {
-      if (liveActive) writeLiveControl(true);
-    };
+    $("liveFpsSel").onchange = () => updateLiveTunnelConfig();
+    $("liveQualitySel").onchange = () => updateLiveTunnelConfig();
     $("liveFullBtn").onclick = () => {
       const el = $("liveStage");
       if (!document.fullscreenElement) el.requestFullscreen?.().catch(() => {});
