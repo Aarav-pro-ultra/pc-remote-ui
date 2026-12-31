@@ -326,6 +326,19 @@
       font-size: 0.88rem; color: var(--text); outline: none; min-width: 0;
     }
     .term-input:focus { border-color: var(--accent); }
+    .term-plan {
+      display: inline-block; margin-bottom: 6px; padding: 3px 8px; border-radius: 7px;
+      font-size: 0.74rem; color: #ddd6fe; background: rgba(139, 92, 246, 0.16);
+      border: 1px solid rgba(139, 92, 246, 0.4); word-break: break-word;
+    }
+    .ai-pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 7px 10px;
+      border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
+      color: var(--muted); font-size: 0.78rem; font-weight: 700; flex-shrink: 0;
+    }
+    .ai-pill.on {
+      background: rgba(139, 92, 246, 0.22); border-color: #a78bfa; color: #ede9fe;
+    }
     .help-cat { margin-bottom: 14px; }
     .help-cat h4 { margin: 0 0 6px; font-size: 0.82rem; text-transform: uppercase; letter-spacing: .05em; color: var(--accent); }
     .help-ex-list { display: flex; flex-direction: column; gap: 5px; }
@@ -440,18 +453,19 @@
               </div>
             </div>
             <div class="chips-row" id="quickChips">
+              <button class="chip" data-chip="close youtube.com and open a new tab">close youtube &amp; new tab</button>
+              <button class="chip" data-chip="set volume to 40 and take a screenshot">vol 40 + screenshot</button>
               <button class="chip" data-chip="open brave">open brave</button>
               <button class="chip" data-chip="play kesariya">play kesariya</button>
               <button class="chip" data-chip="screenshot">screenshot</button>
               <button class="chip" data-chip="status">status</button>
-              <button class="chip" data-chip="volume 50">volume 50</button>
-              <button class="chip" data-chip="mute">mute</button>
               <button class="chip" data-chip="lock">lock</button>
               <button class="chip" data-chip="help">help</button>
             </div>
             <form class="term-bar" id="termForm" autocomplete="off">
+              <button type="button" class="ai-pill on" id="aiToggleBtn" title="Toggle AI natural-language mode">✨ AI</button>
               <span class="term-caret">&gt;</span>
-              <input class="term-input" id="cmdInput" placeholder="open brave, play kesariya, screenshot, help..." />
+              <input class="term-input" id="cmdInput" placeholder="Type a command or ask naturally (e.g. 'close youtube and open a new tab')..." />
               <button class="btn" type="submit" id="queueCmdBtn">Run</button>
             </form>
           </div>
@@ -670,6 +684,8 @@
     let inputHistory = [];
     let inputHistIdx = -1;
     let screenshotBlobCache = {};
+    const AI_MODE_KEY = "pc_drive_ai_mode_v1";
+    let aiMode = localStorage.getItem(AI_MODE_KEY) !== "false";
     let lastSyncReport = null;
     let pollIntervalMs = 0;
     let lastHeadEtag = null;
@@ -1516,6 +1532,26 @@
 
     const HELP_CATEGORIES = [
       {
+        title: "AI Natural Language (Multi-Step)",
+        items: [
+          ["close youtube.com and open a new tab", "Closes YouTube tab & opens new tab"],
+          ["open brave, play kesariya, and set volume to 40", "Multi-step browser + music + volume"],
+          ["set volume to 40 and take a screenshot", "Adjust audio & capture screen"],
+          ["mute pc and lock it", "Mute audio & lock workstation"],
+        ]
+      },
+      {
+        title: "Browser Tabs & Hotkeys",
+        items: [
+          ["close_tab youtube", "Close tab matching keyword"],
+          ["close_tab", "Close currently active tab"],
+          ["new_tab brave", "Focus/launch Brave & open new tab"],
+          ["focus brave", "Bring Brave window to front"],
+          ["hotkey ctrl+shift+t", "Reopen last closed tab"],
+          ["hotkey win+d", "Show desktop / minimize all"],
+        ]
+      },
+      {
         title: "Apps & Browser",
         items: [
           ["open brave", "Launch Brave visibly"],
@@ -1637,11 +1673,15 @@
                <div class="muted" style="font-size:0.75rem;margin-top:6px;">Loading screenshot...</div>
              </div>`
           : "";
+        const planHtml = e.plan
+          ? `<div class="term-plan">🤖 Plan: ${escapeHtml(e.plan)}</div>`
+          : "";
         return `<div class="term-entry">
           <div class="term-entry-top">
             <div class="term-prompt">&gt; ${escapeHtml(e.command)}</div>
             <div class="term-meta">${escapeHtml(fmtTime(e.executed_at))} ${badge}</div>
           </div>
+          ${planHtml}
           <pre class="term-out ${isErr ? "err" : ""}">${escapeHtml(e.output || "")}</pre>
           ${shotHtml}
         </div>`;
@@ -1885,6 +1925,22 @@
     };
 
     // Command Prompt & Log
+    function syncAiToggleUI() {
+      const btn = $("aiToggleBtn");
+      if (!btn) return;
+      btn.classList.toggle("on", aiMode);
+      $("cmdInput").placeholder = aiMode
+        ? "Type a command or ask naturally (e.g. 'close youtube and open a new tab')..."
+        : "Type a direct command (e.g. open brave, close_tab youtube, status)...";
+    }
+    syncAiToggleUI();
+    $("aiToggleBtn").onclick = () => {
+      aiMode = !aiMode;
+      localStorage.setItem(AI_MODE_KEY, String(aiMode));
+      syncAiToggleUI();
+      toast(aiMode ? "✨ AI natural-language mode ON" : "Direct command mode ON", "info", 2000);
+    };
+
     async function submitCliCommand(raw) {
       const cmd = raw.trim();
       if (!cmd) return;
@@ -1893,8 +1949,9 @@
       $("cmdInput").value = "";
       try {
         lastHeadEtag = null;
+        lastHeadSha = null;
         await enqueueAction(
-          { type: "custom_cli", command: cmd },
+          { type: "custom_cli", command: cmd, ai_mode: aiMode },
           "Sent — runs in ~2–3s if your PC is on, or as soon as it boots if it's off."
         );
         await renderTerminal();
