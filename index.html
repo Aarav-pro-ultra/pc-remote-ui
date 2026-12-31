@@ -390,7 +390,7 @@
       background: #06080c; min-height: 280px; max-height: 74vh; display: flex;
       align-items: center; justify-content: center; position: relative; overflow: hidden;
     }
-    .live-stage img { width: 100%; height: 100%; max-height: 74vh; object-fit: contain; display: block; }
+    .live-stage img, .live-stage canvas { width: 100%; height: 100%; max-height: 74vh; object-fit: contain; display: block; }
     .live-placeholder { padding: 36px 16px; text-align: center; color: var(--muted); font-size: 0.88rem; }
     .live-controls {
       display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -537,8 +537,8 @@
               </div>
             </div>
             <div class="live-stage" id="liveStage">
-              <div class="live-placeholder" id="livePlaceholder">Starting on-demand stream from your PC...</div>
-              <img id="liveImg" class="hidden" alt="PC Live Screen" />
+              <div class="live-placeholder" id="livePlaceholder">Starting live tunnel...</div>
+              <canvas id="liveCanvas" class="hidden"></canvas>
             </div>
             <div class="live-controls">
               <label style="font-size:0.76rem;color:var(--muted);">FPS</label>
@@ -2273,13 +2273,17 @@
       toast("Token wiped from this browser.", "info");
     };
 
-    // ── On-Demand Real-Time MJPEG Live View (Cloudflare Quick Tunnel) ──────────
+    // ── On-Demand Real-Time /frame.jpg Live View (Cloudflare Quick Tunnel) ──────
     let liveActive = false;
     let liveMetaPollTimer = null;
     let liveHeartbeatTimer = null;
+    let liveLoopRunning = false;
     let liveRequestedAt = 0;
     let liveTunnelBase = "";
     let liveTunnelToken = "";
+    let liveFpsTimes = [];
+    let liveLastSeq = 0;
+    let liveErrCount = 0;
 
     function setLiveBadge(text, isOn = false) {
       const badge = $("liveBadge");
@@ -2327,6 +2331,68 @@
       }).catch(() => {});
     }
 
+    async function runFrameFetchLoop() {
+      if (liveLoopRunning) return;
+      liveLoopRunning = true;
+      const canvas = $("liveCanvas");
+      const ctx = canvas.getContext("2d");
+
+      while (liveActive && liveTunnelBase && liveTunnelToken) {
+        const t0 = performance.now();
+        const targetFps = Math.max(1, Number($("liveFpsSel")?.value || 10));
+        const frameUrl = `${liveTunnelBase}/frame.jpg?token=${encodeURIComponent(liveTunnelToken)}&t=${Date.now()}`;
+        try {
+          const res = await fetch(frameUrl, { cache: "no-store" });
+          if (!liveActive) break;
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const seq = Number(res.headers.get("X-Frame-Seq") || 0);
+          const blob = await res.blob();
+          const bitmap = await createImageBitmap(blob);
+          if (!liveActive) { bitmap.close(); break; }
+
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          bitmap.close();
+
+          canvas.classList.remove("hidden");
+          $("livePlaceholder").classList.add("hidden");
+          liveErrCount = 0;
+
+          if (seq !== liveLastSeq) {
+            liveLastSeq = seq;
+            const now = performance.now();
+            liveFpsTimes.push(now);
+            while (liveFpsTimes.length > 0 && now - liveFpsTimes[0] > 2000) liveFpsTimes.shift();
+            const fpsVal = liveFpsTimes.length >= 2
+              ? ((liveFpsTimes.length - 1) * 1000 / Math.max(1, now - liveFpsTimes[0])).toFixed(1)
+              : targetFps.toFixed(1);
+            setLiveBadge(`LIVE · ${fpsVal} FPS · Frame #${seq}`, true);
+          }
+
+          const elapsed = performance.now() - t0;
+          const waitMs = Math.max(10, (1000 / targetFps) - elapsed);
+          await new Promise((r) => setTimeout(r, waitMs));
+        } catch {
+          liveErrCount += 1;
+          if (!liveActive) break;
+          if (liveErrCount >= 5) {
+            // Tunnel may have reset — re-check live_meta.json automatically
+            setLiveBadge("RECONNECTING…", false);
+            liveErrCount = 0;
+            liveTunnelBase = "";
+            liveTunnelToken = "";
+            if (!liveMetaPollTimer) liveMetaPollTimer = setInterval(pollLiveTunnelMeta, 1000);
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+      liveLoopRunning = false;
+    }
+
     async function pollLiveTunnelMeta() {
       if (!liveActive) return;
       try {
@@ -2337,20 +2403,13 @@
         const mData = await mRes.json();
         if (!mData.content || mData.encoding !== "base64") return;
         const meta = JSON.parse(new TextDecoder().decode(base64ToUint8(mData.content)));
-        if (meta.mode === "tunnel" && meta.stream_url && Number(meta.session_ts || 0) >= (liveRequestedAt - 2)) {
+        if (meta.mode === "tunnel" && meta.base_url && meta.token && Number(meta.session_ts || 0) >= (liveRequestedAt - 2)) {
           if (liveMetaPollTimer) { clearInterval(liveMetaPollTimer); liveMetaPollTimer = null; }
-          liveTunnelBase = meta.base_url || "";
-          liveTunnelToken = meta.token || "";
-          const img = $("liveImg");
-          img.onload = () => {
-            if (!liveActive) return;
-            img.classList.remove("hidden");
-            $("livePlaceholder").classList.add("hidden");
-          };
-          img.src = meta.stream_url;
-          img.classList.remove("hidden");
-          $("livePlaceholder").classList.add("hidden");
-          setLiveBadge("LIVE · Direct Tunnel", true);
+          liveTunnelBase = meta.base_url;
+          liveTunnelToken = meta.token;
+          liveErrCount = 0;
+          setLiveBadge("LIVE · Connecting…", true);
+          runFrameFetchLoop();
         }
       } catch {
         // Retry on next 1s tick
@@ -2374,8 +2433,10 @@
       liveRequestedAt = Date.now() / 1000;
       liveTunnelBase = "";
       liveTunnelToken = "";
-      $("liveImg").src = "";
-      $("liveImg").classList.add("hidden");
+      liveLastSeq = 0;
+      liveFpsTimes = [];
+      liveErrCount = 0;
+      $("liveCanvas").classList.add("hidden");
       $("livePlaceholder").classList.remove("hidden");
       $("livePlaceholder").textContent = "Starting live tunnel...";
       $("liveToggleBtn").textContent = "Stop";
@@ -2403,8 +2464,12 @@
       liveTunnelToken = "";
       if (liveMetaPollTimer) { clearInterval(liveMetaPollTimer); liveMetaPollTimer = null; }
       if (liveHeartbeatTimer) { clearInterval(liveHeartbeatTimer); liveHeartbeatTimer = null; }
-      const img = $("liveImg");
-      if (img) { img.src = ""; img.classList.add("hidden"); }
+      const canvas = $("liveCanvas");
+      if (canvas) {
+        canvas.classList.add("hidden");
+        const ctx = canvas.getContext("2d");
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
       $("livePlaceholder").classList.remove("hidden");
       $("livePlaceholder").textContent = "Stream stopped. Tap Start to reconnect.";
       $("liveToggleBtn").textContent = "Start";
