@@ -673,6 +673,9 @@
     let lastSyncReport = null;
     let pollIntervalMs = 0;
     let lastHeadEtag = null;
+    let lastHeadSha = null;
+    let lastHistorySig = "";
+    let termRenderSeq = 0;
 
     let navStack = [];
     let renderedItems = [];
@@ -814,6 +817,7 @@
       const cfg = getCfg();
       if (!cfg?.token) throw new Error("Configure GitHub settings first.");
       const res = await fetch(url, {
+        cache: "no-store",
         ...opts,
         headers: {
           "Authorization": `Bearer ${cfg.token}`,
@@ -837,7 +841,7 @@
       // Large file (>1 MB): fetch raw blob via Git Data API
       const sha = data.sha || knownBlobSha;
       if (!sha) return null;
-      const bRes = await ghFetch(`${ghBase(cfg)}/git/blobs/${sha}`);
+      const bRes = await ghFetch(`${ghBase(cfg)}/git/blobs/${sha}?t=${Date.now()}`);
       if (!bRes.ok) throw new Error(`GET blob ${sha.slice(0,8)} failed (${bRes.status})`);
       const bData = await bRes.json();
       return { bytes: base64ToUint8(bData.content), sha };
@@ -922,6 +926,8 @@
         `Queue ${item.type}: ${item.path || item.target_dir || item.id}`,
         actionsSha
       );
+      lastHeadEtag = null;
+      lastHeadSha = null;
       updatePendingUI();
       ensureAutoPoll();
       toast(toastMessage, "ok");
@@ -966,10 +972,17 @@
       if (!cfg?.token) return;
       const headers = { "Cache-Control": "no-cache" };
       if (lastHeadEtag) headers["If-None-Match"] = lastHeadEtag;
-      const res = await ghFetch(`${ghBase(cfg)}/git/ref/heads/${encodeURIComponent(cfg.branch)}`, { headers });
-      if (res.status === 304) return; // Zero rate-limit cost; nothing changed yet
+      const res = await ghFetch(
+        `${ghBase(cfg)}/git/ref/heads/${encodeURIComponent(cfg.branch)}?t=${Date.now()}`,
+        { headers }
+      );
+      if (res.status === 304) return;
       if (res.ok) {
+        const refData = await res.json();
+        const sha = refData?.object?.sha || null;
         lastHeadEtag = res.headers.get("ETag") || lastHeadEtag;
+        if (sha && sha === lastHeadSha) return;
+        lastHeadSha = sha;
         await pollStatusAndRefresh();
       }
     }
@@ -985,9 +998,16 @@
       actionsData = aRes ? JSON.parse(aRes.content) : { queue: [] };
       actionsSha = aRes ? aRes.sha : null;
       pulledIndex = pRes ? JSON.parse(pRes.content) : { files: {} };
+      let historyChanged = false;
       if (hRes) {
-        cmdHistoryEntries = JSON.parse(hRes.content).entries || [];
-        syncInputHistory();
+        const nextEntries = JSON.parse(hRes.content).entries || [];
+        const sig = `${nextEntries.length}:${nextEntries[nextEntries.length - 1]?.id || ""}:${hRes.sha}`;
+        if (sig !== lastHistorySig) {
+          lastHistorySig = sig;
+          cmdHistoryEntries = nextEntries;
+          syncInputHistory();
+          historyChanged = true;
+        }
       }
       if (sRes) {
         lastSyncReport = JSON.parse(sRes.content);
@@ -995,10 +1015,13 @@
         if (currentView === "log") $("logOutput").textContent = sRes.content;
       }
       updatePendingUI();
-      if (currentView === "commands") await renderTerminal();
-      if (prevCount > 0 && (actionsData.queue || []).length < prevCount) {
+      const queueDropped = prevCount > 0 && (actionsData.queue || []).length < prevCount;
+      if (currentView === "commands" && (historyChanged || queueDropped || prevCount > 0)) {
+        await renderTerminal();
+      }
+      if (queueDropped) {
         await loadTreeOnly();
-        toast("PC finished syncing — updated!", "ok", 2500);
+        toast("Done — PC synced!", "ok", 2500);
       }
       if (waitingForPullPath) {
         const entry = pulledIndex.files?.[waitingForPullPath.toLowerCase()];
@@ -1586,6 +1609,7 @@
     }
 
     async function renderTerminal() {
+      const mySeq = ++termRenderSeq;
       const box = $("termHistory");
       const pendingItems = (actionsData.queue || []).filter((q) => q.type === "custom_cli" || q.type === "command");
       const entries = [...cmdHistoryEntries].slice(-40);
@@ -1638,8 +1662,10 @@
       // Hydrate screenshot images inline
       const slots = box.querySelectorAll(".shot-slot");
       for (const slot of slots) {
+        if (mySeq !== termRenderSeq) return;
         try {
           const info = await loadScreenshotUrl(slot.dataset.shotPath, slot.dataset.shotSha || null);
+          if (mySeq !== termRenderSeq) return;
           if (!info) {
             slot.innerHTML = `<div class="muted" style="font-size:0.75rem;margin-top:6px;">Screenshot not found in vault.</div>`;
             continue;
@@ -1650,7 +1676,9 @@
               <button class="pill-btn" data-shot-share="${escapeHtml(slot.dataset.shotPath)}">Share</button>
             </div>`;
         } catch {
-          slot.innerHTML = `<div class="muted" style="font-size:0.75rem;margin-top:6px;">Could not load screenshot preview.</div>`;
+          if (mySeq === termRenderSeq) {
+            slot.innerHTML = `<div class="muted" style="font-size:0.75rem;margin-top:6px;">Could not load screenshot preview.</div>`;
+          }
         }
       }
     }
