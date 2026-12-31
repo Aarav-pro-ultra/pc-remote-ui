@@ -691,6 +691,10 @@
     let lastHeadEtag = null;
     let lastHeadSha = null;
     let lastHistorySig = "";
+    let lastSyncSig = "";
+    let pendingCommandIds = new Set();
+    let pollDeadlineMs = 0;
+    let pollInFlight = false;
     let termRenderSeq = 0;
 
     let navStack = [];
@@ -951,7 +955,10 @@
     }
 
     function updatePendingUI() {
-      const n = (actionsData.queue || []).length;
+      const queuedList = actionsData.queue || [];
+      const uniquePending = new Set(queuedList.map((it) => it.id));
+      pendingCommandIds.forEach((id) => uniquePending.add(id));
+      const n = uniquePending.size;
       const badge = $("pendingBadge");
       badge.classList.toggle("hidden", n === 0);
       $("pendingCount").textContent = String(n);
@@ -960,61 +967,67 @@
         tBadge.classList.toggle("hidden", n === 0);
         $("termPendingCount").textContent = String(n);
       }
-      $("pendingQueueOutput").textContent = n
-        ? JSON.stringify(actionsData.queue, null, 2)
+      $("pendingQueueOutput").textContent = queuedList.length
+        ? JSON.stringify(queuedList, null, 2)
         : "No pending operations.";
     }
 
+    function startAutoPoll(durationMs = 60000) {
+      pollDeadlineMs = Math.max(pollDeadlineMs, Date.now() + durationMs);
+      if (pollTimer) return;
+      const tick = async () => {
+        pollTimer = null;
+        if (pollInFlight) {
+          pollTimer = setTimeout(tick, 2000);
+          return;
+        }
+        pollInFlight = true;
+        try {
+          await fetchLatestReport({ silent: true });
+        } catch {
+          // Keep retrying until deadline or completion
+        } finally {
+          pollInFlight = false;
+        }
+        const stillWaiting =
+          pendingCommandIds.size > 0 ||
+          (actionsData.queue || []).length > 0 ||
+          Boolean(waitingForPullPath);
+        if (stillWaiting && Date.now() < pollDeadlineMs) {
+          pollTimer = setTimeout(tick, 2000);
+        } else if (!stillWaiting) {
+          pollDeadlineMs = 0;
+        }
+      };
+      pollTimer = setTimeout(tick, 2000);
+    }
+
     function ensureAutoPoll() {
-      const q = actionsData.queue || [];
-      const hasPendingCli = q.some((it) => it.type === "custom_cli" || it.type === "command");
-      const pending = q.length > 0 || Boolean(waitingForPullPath);
-      const desiredMs = hasPendingCli ? 2000 : (pending ? 6000 : 0);
-
-      if (desiredMs === 0) {
-        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; pollIntervalMs = 0; }
-        return;
-      }
-      if (pollTimer && pollIntervalMs === desiredMs) return;
-      if (pollTimer) clearInterval(pollTimer);
-      pollIntervalMs = desiredMs;
-      pollTimer = setInterval(() => {
-        pollIfChanged().catch(() => {});
-      }, desiredMs);
+      const hasPending =
+        pendingCommandIds.size > 0 ||
+        (actionsData.queue || []).length > 0 ||
+        Boolean(waitingForPullPath);
+      if (hasPending) startAutoPoll(60000);
     }
 
-    async function pollIfChanged() {
-      const cfg = getCfg();
-      if (!cfg?.token) return;
-      const headers = { "Cache-Control": "no-cache" };
-      if (lastHeadEtag) headers["If-None-Match"] = lastHeadEtag;
-      const res = await ghFetch(
-        `${ghBase(cfg)}/git/ref/heads/${encodeURIComponent(cfg.branch)}?t=${Date.now()}`,
-        { headers }
-      );
-      if (res.status === 304) return;
-      if (res.ok) {
-        const refData = await res.json();
-        const sha = refData?.object?.sha || null;
-        lastHeadEtag = res.headers.get("ETag") || lastHeadEtag;
-        if (sha && sha === lastHeadSha) return;
-        lastHeadSha = sha;
-        await pollStatusAndRefresh();
-      }
-    }
-
-    async function pollStatusAndRefresh() {
-      const prevCount = (actionsData.queue || []).length;
+    // Single unified report/history fetcher used by BOTH the 2s poller and manual Refresh.
+    // Always hits api.github.com Contents API with Authorization + cache: "no-store" + ?t=timestamp.
+    async function fetchLatestReport({ silent = false } = {}) {
+      const prevQueueCount = (actionsData.queue || []).length;
       const [aRes, pRes, sRes, hRes] = await Promise.all([
         ghGetText("actions.json"),
         ghGetText("pulled_index.json"),
         ghGetText("last_sync.json"),
         ghGetText("cmd_history.json")
       ]);
+
       actionsData = aRes ? JSON.parse(aRes.content) : { queue: [] };
       actionsSha = aRes ? aRes.sha : null;
       pulledIndex = pRes ? JSON.parse(pRes.content) : { files: {} };
-      let historyChanged = false;
+
+      let shouldRenderTerm = !silent;
+      let completedAnyPending = false;
+
       if (hRes) {
         const nextEntries = JSON.parse(hRes.content).entries || [];
         const sig = `${nextEntries.length}:${nextEntries[nextEntries.length - 1]?.id || ""}:${hRes.sha}`;
@@ -1022,23 +1035,48 @@
           lastHistorySig = sig;
           cmdHistoryEntries = nextEntries;
           syncInputHistory();
-          historyChanged = true;
+          shouldRenderTerm = true;
+        }
+        const completedIds = new Set(cmdHistoryEntries.map((e) => e.id));
+        for (const pid of [...pendingCommandIds]) {
+          if (completedIds.has(pid)) {
+            pendingCommandIds.delete(pid);
+            completedAnyPending = true;
+            shouldRenderTerm = true;
+          }
         }
       }
+
       if (sRes) {
-        lastSyncReport = JSON.parse(sRes.content);
-        updateHeartbeat(lastSyncReport);
-        if (currentView === "log") $("logOutput").textContent = sRes.content;
+        const parsedSync = JSON.parse(sRes.content);
+        const sSig = `${parsedSync.synced_at || ""}:${sRes.sha}`;
+        if (sSig !== lastSyncSig || !silent) {
+          lastSyncSig = sSig;
+          lastSyncReport = parsedSync;
+          updateHeartbeat(lastSyncReport);
+          $("logOutput").textContent = sRes.content;
+        }
+        const syncResults = parsedSync.action_results || [];
+        for (const pid of [...pendingCommandIds]) {
+          if (syncResults.some((r) => r.id === pid)) {
+            pendingCommandIds.delete(pid);
+            completedAnyPending = true;
+            shouldRenderTerm = true;
+          }
+        }
       }
+
+      const queueDropped = prevQueueCount > 0 && (actionsData.queue || []).length < prevQueueCount;
       updatePendingUI();
-      const queueDropped = prevCount > 0 && (actionsData.queue || []).length < prevCount;
-      if (currentView === "commands" && (historyChanged || queueDropped || prevCount > 0)) {
+
+      if (currentView === "commands" && (shouldRenderTerm || queueDropped)) {
         await renderTerminal();
       }
-      if (queueDropped) {
-        await loadTreeOnly();
-        toast("Done — PC synced!", "ok", 2500);
+      if (queueDropped || completedAnyPending) {
+        if (queueDropped) await loadTreeOnly();
+        toast("Done — output updated!", "ok", 2500);
       }
+
       if (waitingForPullPath) {
         const entry = pulledIndex.files?.[waitingForPullPath.toLowerCase()];
         if (entry) {
@@ -1050,7 +1088,10 @@
           }
         }
       }
-      ensureAutoPoll();
+    }
+
+    async function pollStatusAndRefresh() {
+      await fetchLatestReport({ silent: false });
     }
 
     function updateHeartbeat(report) {
@@ -1724,16 +1765,7 @@
     }
 
     async function loadCommands() {
-      const [hRes, aRes] = await Promise.all([
-        ghGetText("cmd_history.json"),
-        ghGetText("actions.json")
-      ]);
-      cmdHistoryEntries = hRes ? (JSON.parse(hRes.content).entries || []) : [];
-      actionsData = aRes ? JSON.parse(aRes.content) : { queue: [] };
-      actionsSha = aRes ? aRes.sha : null;
-      syncInputHistory();
-      updatePendingUI();
-      await renderTerminal();
+      await fetchLatestReport({ silent: false });
       ensureAutoPoll();
     }
 
@@ -1950,11 +1982,16 @@
       try {
         lastHeadEtag = null;
         lastHeadSha = null;
-        await enqueueAction(
+        const queuedItem = await enqueueAction(
           { type: "custom_cli", command: cmd, ai_mode: aiMode },
           "Sent — runs in ~2–3s if your PC is on, or as soon as it boots if it's off."
         );
+        if (queuedItem?.id) {
+          pendingCommandIds.add(queuedItem.id);
+        }
+        updatePendingUI();
         await renderTerminal();
+        startAutoPoll(60000);
       } catch (err) { toast(err.message, "err"); }
     }
 
@@ -1981,7 +2018,7 @@
       $("cmdInput").value = btn.dataset.chip;
       $("cmdInput").focus();
     };
-    $("termRefreshBtn").onclick = () => loadCommands().catch((e) => toast(e.message, "err"));
+    $("termRefreshBtn").onclick = () => fetchLatestReport({ silent: false }).catch((e) => toast(e.message, "err"));
     $("openHelpBtn").onclick = () => { renderHelpModal(); showModal("helpModal"); };
     $("helpBody").onclick = (e) => {
       const btn = e.target.closest("[data-fill-cmd]");
