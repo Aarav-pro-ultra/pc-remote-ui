@@ -3,6 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <title>PC Drive — Remote PC Control</title>
   <style>
     :root {
@@ -415,16 +418,18 @@
                 <span class="muted" style="font-size:.74rem;">FPS</span>
                 <select class="sel" id="liveFps">
                   <option value="5">5</option>
-                  <option value="10" selected>10</option>
+                  <option value="10">10</option>
                   <option value="15">15</option>
+                  <option value="30" selected>30</option>
+                  <option value="60">60</option>
                 </select>
                 <span class="muted" style="font-size:.74rem;">Quality</span>
                 <select class="sel" id="liveQual">
                   <option value="low">Low (800px)</option>
                   <option value="med" selected>Med (1024px)</option>
-                  <option value="high">High (1280px)</option>
+                  <option value="high">High (1366px)</option>
                 </select>
-                <span class="muted" id="liveStats" style="font-size:.73rem;margin-left:auto;">Direct HTTPS • Cursor</span>
+                <span class="muted" id="liveStats" style="font-size:.73rem;margin-left:auto;">v7 • WSS 60 FPS</span>
               </div>
             </div>
             <div class="live-dock" id="liveDock"></div>
@@ -915,21 +920,23 @@
       },
     };
 
-    // ── Live View Engine (120s TTL, 20s HB, rAF Canvas, Auto-Restart) ────────
+    // ── Live View Engine (180s TTL, 20s HB, Binary WSS up to 60 FPS + Fallback) ──
     const LiveViewEngine = {
       active: false,
       consoleOpen: false,
       requestId: "",
       baseUrl: "",
+      wsUrl: "",
       token: "",
-      fps: 10,
+      ws: null,
+      fps: 30,
       quality: "med",
       hbTimer: null,
       waitTimer: null,
       stallTimer: null,
       loopRunning: false,
       rafId: null,
-      pendingImg: null,
+      busyDecode: false,
       lastFrameAt: 0,
       lastSeq: 0,
       frameTimes: [],
@@ -955,6 +962,7 @@
         if (this.waitTimer) { clearTimeout(this.waitTimer); this.waitTimer = null; }
         if (this.stallTimer) { clearInterval(this.stallTimer); this.stallTimer = null; }
         if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = null; }
+        if (this.ws) { try { this.ws.onclose = null; this.ws.onerror = null; this.ws.onmessage = null; this.ws.close(); } catch {} this.ws = null; }
       },
 
       async writeControl(active, restart = false) {
@@ -962,7 +970,7 @@
         const payload = {
           active,
           request_id: this.requestId,
-          ttl: 120,
+          ttl: 180,
           fps: this.fps,
           quality: this.quality,
           restart: !!restart,
@@ -975,28 +983,31 @@
         if (!State.ready()) { UI.toast("Configure GitHub in Settings first.", "err"); UI.openModal("settingsModal"); return; }
         this.clearTimers();
         this.loopRunning = false;
-        this.pendingImg = null;
+        this.busyDecode = false;
         this.active = true;
         this.baseUrl = "";
+        this.wsUrl = "";
         this.token = "";
         this.lastFrameAt = 0;
         this.lastSeq = 0;
         this.frameTimes = [];
         this.requestId = uid("live");
+        this.fps = parseInt($("liveFps").value, 10) || 30;
+        this.quality = $("liveQual").value || "med";
         if (!forceRestart) this.autoRetries = 0;
         $("liveStopBtn").textContent = "Stop";
         $("liveStopBtn").classList.add("on");
         this.setBadge("wait", forceRestart ? "RESTARTING..." : "STARTING...");
-        this.setPlaceholder(forceRestart ? "Restarting live tunnel..." : "Waiting for PC to start tunnel...", true);
+        this.setPlaceholder(forceRestart ? "Restarting live tunnel..." : "Signaling PC to start live stream...", true);
 
         this.writeControl(true, forceRestart).catch(e => {
           this.setPlaceholder(`Could not signal PC: ${e.message}`, true);
           this.setBadge("idle", "ERROR");
         });
 
-        // 20s heartbeat keeps 120s PC TTL comfortably alive
+        // 20s heartbeat keeps 180s PC TTL comfortably alive
         this.hbTimer = setInterval(() => {
-          if (this.active && State.activeView === "live" && !document.hidden) {
+          if (this.active && State.activeView === "live") {
             this.writeControl(true, false).catch(() => {});
           }
         }, 20000);
@@ -1004,28 +1015,31 @@
         const startedAt = Date.now();
         const pollMeta = async () => {
           if (!this.active) return;
-          if (Date.now() - startedAt > 35000) {
-            this.handleStall("Timed out waiting for tunnel (35s)");
+          const elapsed = Math.round((Date.now() - startedAt) / 1000);
+          if (elapsed > 60) {
+            this.handleStall("Timed out waiting for tunnel (60s)");
             return;
           }
+          this.setPlaceholder(`Waiting for PC tunnel (${elapsed}s)...`, true);
           try {
             const f = await GitHubAPI.getFile("live_meta.json", "live-stream");
             if (f) {
               const m = JSON.parse(f.text());
               if (m.mode === "tunnel" && m.request_id === this.requestId && m.base_url && m.token) {
                 this.baseUrl = m.base_url.replace(/\/+$/, "");
+                this.wsUrl = m.ws_url || `${this.baseUrl.replace(/^http/, "ws")}/ws?token=${encodeURIComponent(m.token)}`;
                 this.token = m.token;
                 this.autoRetries = 0;
-                this.setBadge("wait", "LOADING...");
-                this.setPlaceholder("Tunnel ready — loading frame 1...", true);
-                this.startFrameLoop();
+                this.setBadge("wait", "CONNECTING...");
+                this.setPlaceholder("Tunnel ready — opening live WSS stream...", true);
+                this.startWsStream();
                 return;
               }
             }
           } catch {}
-          this.waitTimer = setTimeout(pollMeta, 1100);
+          this.waitTimer = setTimeout(pollMeta, 1000);
         };
-        this.waitTimer = setTimeout(pollMeta, 900);
+        this.waitTimer = setTimeout(pollMeta, 800);
       },
 
       handleStall(reason) {
@@ -1041,27 +1055,99 @@
         }
       },
 
-      startFrameLoop() {
+      drawBitmap(bitmap, modeLabel, kb) {
+        const canvas = $("liveCanvas");
+        const ctx = canvas.getContext("2d");
+        const now = Date.now();
+        this.lastFrameAt = now;
+        this.lastSeq += 1;
+        this.frameTimes.push(now);
+        while (this.frameTimes.length && now - this.frameTimes[0] > 2000) this.frameTimes.shift();
+        const effFps = this.frameTimes.length > 1 ? ((this.frameTimes.length - 1) / ((now - this.frameTimes[0]) / 1000)).toFixed(0) : this.fps;
+        if (this.rafId) cancelAnimationFrame(this.rafId);
+        this.rafId = requestAnimationFrame(() => {
+          if (!this.active) { try { bitmap.close(); } catch {} return; }
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          try { bitmap.close(); } catch {}
+          this.setPlaceholder("", false);
+          this.setBadge("on", `LIVE · ${effFps} FPS · ${modeLabel} · ${kb}KB · #${this.lastSeq}`);
+        });
+      },
+
+      startWsStream() {
         this.loopRunning = true;
         this.lastFrameAt = Date.now();
+        let gotFirst = false;
+
+        this.stallTimer = setInterval(() => {
+          if (this.active && this.loopRunning && Date.now() - this.lastFrameAt > 12000) {
+            this.handleStall("Stream stalled >12s");
+          }
+        }, 2500);
+
+        const fallbackToHttp = () => {
+          if (!this.active || !this.loopRunning) return;
+          if (this.ws) { try { this.ws.onclose = null; this.ws.onerror = null; this.ws.onmessage = null; this.ws.close(); } catch {} this.ws = null; }
+          $("liveStats").textContent = "v7 • HTTP fallback";
+          this.startFrameLoop();
+        };
+
+        try {
+          const ws = new WebSocket(this.wsUrl);
+          ws.binaryType = "blob";
+          this.ws = ws;
+          const wsOpenTimeout = setTimeout(() => {
+            if (!gotFirst && this.ws === ws) fallbackToHttp();
+          }, 5500);
+
+          ws.onopen = () => {
+            if (!this.active || this.ws !== ws) return;
+            $("liveStats").textContent = `v7 • WSS (${this.fps} FPS)`;
+            try { ws.send(JSON.stringify({ fps: this.fps, quality: this.quality })); } catch {}
+          };
+          ws.onmessage = ev => {
+            if (!this.active || this.ws !== ws || !(ev.data instanceof Blob)) return;
+            gotFirst = true;
+            clearTimeout(wsOpenTimeout);
+            if (this.busyDecode) return; // Drop frame if browser still decoding previous (zero lag buildup!)
+            this.busyDecode = true;
+            const kb = Math.round(ev.data.size / 1024);
+            createImageBitmap(ev.data).then(bm => {
+              this.busyDecode = false;
+              this.drawBitmap(bm, "WSS", kb);
+            }).catch(() => { this.busyDecode = false; });
+          };
+          ws.onerror = () => {
+            clearTimeout(wsOpenTimeout);
+            if (!gotFirst) fallbackToHttp();
+          };
+          ws.onclose = () => {
+            clearTimeout(wsOpenTimeout);
+            if (!this.active || !this.loopRunning || this.ws !== ws) return;
+            if (!gotFirst) fallbackToHttp();
+            else setTimeout(() => { if (this.active && this.loopRunning) this.startWsStream(); }, 600);
+          };
+        } catch {
+          fallbackToHttp();
+        }
+      },
+
+      startFrameLoop() {
         const canvas = $("liveCanvas");
         const ctx = canvas.getContext("2d");
         let consecErr = 0;
 
-        // Stall watchdog (>10s without a decoded frame triggers clean auto-restart)
-        this.stallTimer = setInterval(() => {
-          if (this.active && this.loopRunning && Date.now() - this.lastFrameAt > 10000) {
-            this.handleStall("Stream stalled >10s");
-          }
-        }, 2500);
-
         const nextFrame = () => {
-          if (!this.active || !this.loopRunning) return;
+          if (!this.active || !this.loopRunning || this.ws) return;
           const t0 = performance.now();
           const img = new Image();
           img.decoding = "async";
           img.onload = () => {
-            if (!this.active || !this.loopRunning) return;
+            if (!this.active || !this.loopRunning || this.ws) return;
             consecErr = 0;
             const now = Date.now();
             this.lastFrameAt = now;
@@ -1083,19 +1169,18 @@
               this.setBadge("on", `LIVE · ${effFps} FPS · ${latMs}ms · #${this.lastSeq}`);
             });
 
-            const delay = Math.max(8, (1000 / this.fps) - latMs);
+            const delay = Math.max(4, (1000 / this.fps) - latMs);
             setTimeout(nextFrame, delay);
           };
           img.onerror = () => {
-            if (!this.active || !this.loopRunning) return;
+            if (!this.active || !this.loopRunning || this.ws) return;
             consecErr += 1;
-            if (consecErr >= 6) {
+            if (consecErr >= 8) {
               this.handleStall("Lost connection to tunnel");
               return;
             }
-            setTimeout(nextFrame, 500);
+            setTimeout(nextFrame, 400);
           };
-          // Never send GitHub Authorization header to trycloudflare.com
           img.src = `${this.baseUrl}/frame.jpg?token=${encodeURIComponent(this.token)}&t=${Date.now()}`;
         };
         nextFrame();
@@ -1106,7 +1191,7 @@
         this.active = false;
         this.loopRunning = false;
         this.clearTimers();
-        this.pendingImg = null;
+        this.busyDecode = false;
         $("liveStopBtn").textContent = "Start";
         $("liveStopBtn").classList.remove("on");
         this.setBadge("idle", "STOPPED");
@@ -1117,8 +1202,12 @@
       },
 
       async pushConfig() {
-        this.fps = parseInt($("liveFps").value, 10) || 10;
+        this.fps = parseInt($("liveFps").value, 10) || 30;
         this.quality = $("liveQual").value || "med";
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          try { this.ws.send(JSON.stringify({ fps: this.fps, quality: this.quality })); } catch {}
+          $("liveStats").textContent = `v7 • WSS (${this.fps} FPS)`;
+        }
         if (this.active && this.baseUrl && this.token) {
           fetch(`${this.baseUrl}/config?token=${encodeURIComponent(this.token)}&fps=${this.fps}&quality=${encodeURIComponent(this.quality)}&t=${Date.now()}`, { cache: "no-store" }).catch(() => {});
         }
@@ -1633,10 +1722,7 @@
       else if (el.requestFullscreen) el.requestFullscreen();
     };
 
-    // Lifecycle cleanup so closing/backgrounding stops Live View immediately
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden && LiveViewEngine.active) LiveViewEngine.stop(true);
-    });
+    // Lifecycle cleanup so closing/navigating away stops Live View cleanly (do not kill on brief visibilitychange flickers)
     const killLive = () => { if (LiveViewEngine.active) LiveViewEngine.stop(true); };
     window.addEventListener("pagehide", killLive);
     window.addEventListener("beforeunload", killLive);
