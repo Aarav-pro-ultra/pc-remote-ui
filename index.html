@@ -331,6 +331,21 @@
       font-size: 0.74rem; color: #ddd6fe; background: rgba(139, 92, 246, 0.16);
       border: 1px solid rgba(139, 92, 246, 0.4); word-break: break-word;
     }
+    .badge.partial {
+      background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid #f59e0b;
+    }
+    .term-breakdown { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+    .term-section {
+      border-radius: 8px; padding: 6px 9px; font-size: 0.78rem; line-height: 1.4;
+      border: 1px solid #242d3d; background: #0e141f;
+    }
+    .term-section.done { border-color: rgba(34, 197, 94, 0.4); background: rgba(34, 197, 94, 0.07); }
+    .term-section.notdone { border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08); }
+    .term-section-title { font-weight: 700; margin-bottom: 3px; font-size: 0.73rem; letter-spacing: .03em; text-transform: uppercase; }
+    .term-section.done .term-section-title { color: #86efac; }
+    .term-section.notdone .term-section-title { color: #fcd34d; }
+    .term-section ul { margin: 0; padding-left: 16px; }
+    .term-section li { word-break: break-word; }
     .ai-pill {
       display: inline-flex; align-items: center; gap: 4px; padding: 7px 10px;
       border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
@@ -976,36 +991,52 @@
     let lastRenderedSyncTs = "";
     let pollIntervalTimer = null;
     let pollStopTimeMs = 0;
+    let pollBurstStartMs = 0;
 
     function stopAutoPoll() {
       if (pollIntervalTimer) {
-        clearInterval(pollIntervalTimer);
+        clearTimeout(pollIntervalTimer);
         pollIntervalTimer = null;
       }
       pollStopTimeMs = 0;
     }
 
-    function startAutoPoll(durationMs = 60000) {
-      pollStopTimeMs = Math.max(pollStopTimeMs, Date.now() + durationMs);
-      if (pollIntervalTimer) return;
-      pollIntervalTimer = setInterval(async () => {
-        if (pollInFlight) return;
-        pollInFlight = true;
-        try {
-          await refreshCommandOutput({ forceRender: false });
-        } catch {
-          // Transient error — keep polling until deadline or completion
-        } finally {
-          pollInFlight = false;
+    function scheduleNextPoll() {
+      if (pollIntervalTimer) clearTimeout(pollIntervalTimer);
+      const now = Date.now();
+      const stillWaiting =
+        pendingCommandIds.size > 0 ||
+        (actionsData.queue || []).length > 0 ||
+        Boolean(waitingForPullPath);
+      if (now >= pollStopTimeMs || !stillWaiting) {
+        stopAutoPoll();
+        return;
+      }
+      // 1s fast-poll burst for the first 15s after sending a command, then 2s up to 60s
+      const elapsed = now - pollBurstStartMs;
+      const delayMs = elapsed < 15000 ? 1000 : 2000;
+      pollIntervalTimer = setTimeout(async () => {
+        if (!pollInFlight) {
+          pollInFlight = true;
+          try {
+            await refreshCommandOutput({ forceRender: false });
+          } catch {
+            // Transient error — keep polling until deadline or completion
+          } finally {
+            pollInFlight = false;
+          }
         }
-        const stillWaiting =
-          pendingCommandIds.size > 0 ||
-          (actionsData.queue || []).length > 0 ||
-          Boolean(waitingForPullPath);
-        if (Date.now() >= pollStopTimeMs || !stillWaiting) {
-          stopAutoPoll();
-        }
-      }, 2000);
+        scheduleNextPoll();
+      }, delayMs);
+    }
+
+    function startAutoPoll(durationMs = 60000, { resetBurst = false } = {}) {
+      const now = Date.now();
+      if (resetBurst || !pollBurstStartMs || !pollIntervalTimer) {
+        pollBurstStartMs = now;
+      }
+      pollStopTimeMs = Math.max(pollStopTimeMs, now + durationMs);
+      scheduleNextPoll();
     }
 
     function ensureAutoPoll() {
@@ -1716,8 +1747,11 @@
 
       let html = entries.map((e, i) => {
         const isErr = e.status === "error";
+        const isPartial = e.status === "partial";
         const badge = isErr
           ? `<span class="badge" style="background:rgba(239,68,68,.2);color:#fca5a5;border:1px solid var(--err);">error</span>`
+          : isPartial
+          ? `<span class="badge partial">partial</span>`
           : `<span class="badge pulled">ok</span>`;
         const shotHtml = e.screenshot_path
           ? `<div class="shot-slot" data-shot-path="${escapeHtml(e.screenshot_path)}" data-shot-sha="${escapeHtml(e.screenshot_sha || "")}">
@@ -1727,13 +1761,29 @@
         const planHtml = e.plan
           ? `<div class="term-plan">🤖 Plan: ${escapeHtml(e.plan)}</div>`
           : "";
+        const doneList = Array.isArray(e.done) ? e.done : [];
+        const notDoneList = Array.isArray(e.not_done) ? e.not_done : [];
+        let bodyHtml = "";
+        if (doneList.length || notDoneList.length) {
+          const aiErrMatch = (e.output || "").match(/^\[AI ERROR\].*$/m);
+          const aiErrHtml = aiErrMatch ? `<pre class="term-out err" style="margin-bottom:5px;">${escapeHtml(aiErrMatch[0])}</pre>` : "";
+          const doneHtml = doneList.length
+            ? `<div class="term-section done"><div class="term-section-title">Done (${doneList.length})</div><ul>${doneList.map((d) => `<li>${escapeHtml(d)}</li>`).join("")}</ul></div>`
+            : "";
+          const ndHtml = notDoneList.length
+            ? `<div class="term-section notdone"><div class="term-section-title">Could not do / Skipped (${notDoneList.length})</div><ul>${notDoneList.map((nd) => `<li>${escapeHtml(nd)}</li>`).join("")}</ul></div>`
+            : "";
+          bodyHtml = `${aiErrHtml}<div class="term-breakdown">${doneHtml}${ndHtml}</div>`;
+        } else {
+          bodyHtml = `<pre class="term-out ${isErr ? "err" : ""}">${escapeHtml(e.output || "")}</pre>`;
+        }
         return `<div class="term-entry">
           <div class="term-entry-top">
             <div class="term-prompt">&gt; ${escapeHtml(e.command)}</div>
             <div class="term-meta">${escapeHtml(fmtTime(e.executed_at))} ${badge}</div>
           </div>
           ${planHtml}
-          <pre class="term-out ${isErr ? "err" : ""}">${escapeHtml(e.output || "")}</pre>
+          ${bodyHtml}
           ${shotHtml}
         </div>`;
       }).join("");
@@ -2001,7 +2051,7 @@
         }
         updatePendingUI();
         await renderTerminal();
-        startAutoPoll(60000);
+        startAutoPoll(60000, { resetBurst: true });
       } catch (err) { toast(err.message, "err"); }
     }
 
