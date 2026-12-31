@@ -369,6 +369,7 @@
                 <span class="badge-pend hidden" id="termPend"><span class="pulse"></span><span id="termPendN">0</span></span>
               </div>
               <div class="term-acts">
+                <button class="pill danger hidden" id="cancelTaskBtn" title="Cancel running command">Cancel</button>
                 <button class="pill on" id="newConsoleBtn">+ New</button>
                 <button class="pill" id="clearMemBtn" title="Clear AI memory">Clear</button>
                 <button class="pill" id="termRefreshBtn">Refresh</button>
@@ -429,7 +430,7 @@
                   <option value="med" selected>Med (1024px)</option>
                   <option value="high">High (1366px)</option>
                 </select>
-                <span class="muted" id="liveStats" style="font-size:.73rem;margin-left:auto;">v7 • WSS 60 FPS</span>
+                <span class="muted" id="liveStats" style="font-size:.73rem;margin-left:auto;">v8 • WSS 60 FPS</span>
               </div>
             </div>
             <div class="live-dock" id="liveDock"></div>
@@ -628,8 +629,9 @@
         if (view === "commands") {
           ConsoleEngine.dockTo("main");
           ConsoleEngine.refresh();
+          ConsoleEngine.ensureAutoPoll();
         } else if (view === "live") {
-          if (LiveViewEngine.consoleOpen) ConsoleEngine.dockTo("live");
+          if (LiveViewEngine.consoleOpen) { ConsoleEngine.dockTo("live"); ConsoleEngine.ensureAutoPoll(); }
           LiveViewEngine.start(false);
         } else if (view === "log") {
           DriveEngine.loadLog();
@@ -642,6 +644,7 @@
         const cn = State.pendingIds.size;
         $("termPend").classList.toggle("hidden", cn === 0);
         $("termPendN").textContent = cn;
+        if ($("cancelTaskBtn")) $("cancelTaskBtn").classList.toggle("hidden", cn === 0);
       },
       downloadBytes(bytes, name, mime) {
         const url = URL.createObjectURL(new Blob([bytes], { type: mime || mimeOf(name) }));
@@ -740,7 +743,8 @@
     // ── Reusable Console Engine (Main Tab + Live View Split-Screen) ──────────
     const ConsoleEngine = {
       pollTimer: null,
-      pollEnd: 0,
+      autoPollTimer: null,
+      cmdProgress: null,
       inputHist: [],
       histIdx: -1,
       inFlight: false,
@@ -779,33 +783,63 @@
         UI.toast("AI memory reset for this console.", "ok");
       },
 
-      startBurstPoll(durationMs = 60000) {
-        this.pollEnd = Math.max(this.pollEnd, Date.now() + durationMs);
-        if (this.pollTimer) return;
+      ensureAutoPoll() {
+        if (this.autoPollTimer) return;
         const tick = async () => {
-          this.pollTimer = null;
-          await this.refresh();
-          if (State.pendingIds.size > 0 && Date.now() < this.pollEnd) {
-            this.pollTimer = setTimeout(tick, 1000);
+          this.autoPollTimer = null;
+          const visible = State.activeView === "commands" || (State.activeView === "live" && LiveViewEngine.consoleOpen);
+          const hasPending = State.pendingIds.size > 0 || (State.actions.queue || []).length > 0;
+          if (State.ready() && (visible || hasPending)) {
+            await this.refresh();
+          }
+          // Poll every 2s whenever ANY command is running (no 60s cutoff!), else gentle 4s check while console is open
+          if (visible || hasPending) {
+            this.autoPollTimer = setTimeout(tick, hasPending ? 2000 : 4000);
           }
         };
-        this.pollTimer = setTimeout(tick, 900);
+        this.autoPollTimer = setTimeout(tick, 1200);
+      },
+
+      startBurstPoll() {
+        this.ensureAutoPoll();
+        if (this.pollTimer) clearTimeout(this.pollTimer);
+        this.pollTimer = setTimeout(async () => {
+          this.pollTimer = null;
+          await this.refresh();
+          this.ensureAutoPoll();
+        }, 1200);
+      },
+
+      async cancelCommand(cmdId = "*") {
+        if (!State.ready()) return;
+        try {
+          UI.toast("Sending cancel signal to PC...", "info", 2200);
+          const payload = { cancel: true, command_id: cmdId || "*", ts: Date.now() / 1000 };
+          await GitHubAPI.putFile("cancel_control.json", textToB64(JSON.stringify(payload) + "\n"), `Cancel command ${cmdId}`);
+          UI.toast("Cancel sent — stopping PC task in ~2s.", "ok", 2800);
+          this.ensureAutoPoll();
+        } catch (e) {
+          UI.toast(`Cancel failed: ${e.message}`, "err");
+        }
       },
 
       async refresh() {
         if (!State.ready() || this.inFlight) return;
         this.inFlight = true;
         try {
-          const [hf, af] = await Promise.all([
+          const [hf, af, pf] = await Promise.all([
             GitHubAPI.getFile("cmd_history.json").catch(() => null),
             GitHubAPI.getFile("actions.json").catch(() => null),
+            GitHubAPI.getFile("cmd_progress.json").catch(() => null),
           ]);
+          const doneIds = new Set();
           if (hf) {
             const parsed = JSON.parse(hf.text());
             if (Array.isArray(parsed.entries)) {
               State.cmdHistory = parsed.entries;
               for (const e of parsed.entries) {
                 if (e && e.id) {
+                  doneIds.add(e.id);
                   State.pendingIds.delete(e.id);
                   State.optimisticCmds.delete(e.id);
                 }
@@ -815,6 +849,24 @@
           if (af) {
             State.actions = JSON.parse(af.text()) || { queue: [] };
             State.actionsSha = af.sha;
+            // Hydrate any in-flight CLI commands from actions.json (survives refresh/reopen!)
+            for (const q of (State.actions.queue || [])) {
+              if (q && q.id && (q.type === "custom_cli" || q.type === "command") && !doneIds.has(q.id)) {
+                State.pendingIds.add(q.id);
+                if (!State.optimisticCmds.has(q.id)) {
+                  State.optimisticCmds.set(q.id, {
+                    id: q.id,
+                    session_id: q.session_id || "default",
+                    command: q.command || "",
+                    status: "pending",
+                    executed_at: q.created_at || new Date().toISOString(),
+                  });
+                }
+              }
+            }
+          }
+          if (pf) {
+            try { this.cmdProgress = JSON.parse(pf.text()); } catch { this.cmdProgress = null; }
           }
           UI.updatePendingBadges();
           this.render();
@@ -858,7 +910,9 @@
       render() {
         const box = $("termScroll");
         const items = this.visibleEntries();
-        const sig = JSON.stringify(items.map(x => [x.id, x.status, x.output, x.screenshot_path ? State.shotCache.get(x.screenshot_path) : ""]));
+        const prog = this.cmdProgress;
+        const progSig = prog ? `${prog.command_id}:${prog.step}:${prog.text}` : "";
+        const sig = JSON.stringify([progSig, items.map(x => [x.id, x.status, x.output, x.screenshot_path ? State.shotCache.get(x.screenshot_path) : ""])]);
         if (sig === this.lastRenderedSig) return;
         const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
         this.lastRenderedSig = sig;
@@ -868,12 +922,17 @@
         }
         box.innerHTML = items.map(e => {
           const isPend = e.status === "sending" || e.status === "pending";
+          const isCancel = e.status === "cancelled";
           const tStr = e.executed_at ? new Date(e.executed_at).toLocaleTimeString([], { hour:"2-digit", minute:"2-digit", second:"2-digit" }) : "";
           const src = e.ai_source || "";
-          const srcBadge = src === "gemini" || src === "openrouter" ? `<span class="tag ai">✨ ${esc(src)}</span>`
+          const srcBadge = isPend ? `<span class="tag w">${e.status === "sending" ? "sending..." : "running..."}</span>`
+            : isCancel ? `<span class="tag w">cancelled</span>`
+            : (src === "gemini" || src === "openrouter") ? `<span class="tag ai">✨ ${esc(src)}</span>`
             : src.includes("error") ? `<span class="tag er">⚠ error</span>`
-            : isPend ? `<span class="tag w">${e.status === "sending" ? "sending..." : "running..."}</span>`
             : `<span class="tag m">${esc(src || "direct")}</span>`;
+          const cancelBtn = isPend ? `<button class="pill danger" style="padding:2px 8px;font-size:.68rem;" data-cancel="${esc(e.id)}">Cancel</button>` : "";
+          const liveStep = (isPend && prog && prog.command_id === e.id && prog.text)
+            ? `<div class="t-plan">Step ${esc(prog.step)}/${esc(prog.max_steps)}: ${esc(prog.text)}</div>` : "";
           const reply = e.reply ? `<div class="t-reply">${esc(e.reply)}</div>` : "";
           const plan = e.plan ? `<div class="t-plan">Plan: ${esc(e.plan)}</div>` : "";
           const out = e.output ? `<pre class="t-out${e.status === "error" ? " err" : ""}">${esc(e.output)}</pre>` : "";
@@ -882,8 +941,9 @@
             const url = State.shotCache.get(e.screenshot_path);
             shot = (url && url !== "loading") ? `<img class="t-shot" src="${url}" alt="Screenshot" />` : `<div class="muted" style="margin-top:6px;font-size:.74rem;">Loading screenshot...</div>`;
           }
-          return `<div class="t-entry"><div class="t-top"><span class="t-cmd">&gt; ${esc(e.command)}</span><span class="t-meta">${srcBadge}<span>${esc(tStr)}</span></span></div>${reply}${plan}${out}${shot}</div>`;
+          return `<div class="t-entry"><div class="t-top"><span class="t-cmd">&gt; ${esc(e.command)}</span><span class="t-meta">${cancelBtn}${srcBadge}<span>${esc(tStr)}</span></span></div>${liveStep}${reply}${plan}${out}${shot}</div>`;
         }).join("");
+        box.querySelectorAll("[data-cancel]").forEach(btn => btn.onclick = () => this.cancelCommand(btn.dataset.cancel));
         if (nearBottom || items.some(i => i.status === "sending" || i.status === "pending")) {
           box.scrollTop = box.scrollHeight;
         }
@@ -1685,6 +1745,10 @@
 
     // Console
     $("consoleSel").onchange = e => { State.activeConsoleId = e.target.value; State.saveConsoles(); ConsoleEngine.lastRenderedSig = ""; ConsoleEngine.render(); };
+    if ($("cancelTaskBtn")) $("cancelTaskBtn").onclick = () => {
+      const firstId = [...State.pendingIds][0] || "*";
+      ConsoleEngine.cancelCommand(firstId);
+    };
     $("newConsoleBtn").onclick = () => ConsoleEngine.newConsole();
     $("clearMemBtn").onclick = () => ConsoleEngine.clearMemory();
     $("termRefreshBtn").onclick = () => ConsoleEngine.refresh();
