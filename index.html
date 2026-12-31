@@ -537,8 +537,8 @@
               </div>
             </div>
             <div class="live-stage" id="liveStage">
-              <div class="live-placeholder" id="livePlaceholder">Starting live tunnel...</div>
-              <canvas id="liveCanvas" class="hidden"></canvas>
+              <div class="live-placeholder" id="livePlaceholder">Waiting for PC to start tunnel...</div>
+              <img id="liveImg" class="hidden" alt="PC Live Screen" />
             </div>
             <div class="live-controls">
               <label style="font-size:0.76rem;color:var(--muted);">FPS</label>
@@ -2273,16 +2273,17 @@
       toast("Token wiped from this browser.", "info");
     };
 
-    // ── On-Demand Real-Time /frame.jpg Live View (Cloudflare Quick Tunnel) ──────
+    // ── On-Demand CORS-Free Image() Preloader Live View (Cloudflare Quick Tunnel) ──
     let liveActive = false;
     let liveMetaPollTimer = null;
     let liveHeartbeatTimer = null;
-    let liveLoopRunning = false;
-    let liveRequestedAt = 0;
+    let liveFrameTimer = null;
+    let liveRequestId = "";
+    let liveStartTimeMs = 0;
     let liveTunnelBase = "";
     let liveTunnelToken = "";
     let liveFpsTimes = [];
-    let liveLastSeq = 0;
+    let liveFrameCount = 0;
     let liveErrCount = 0;
 
     function setLiveBadge(text, isOn = false) {
@@ -2293,16 +2294,22 @@
       txt.textContent = text;
     }
 
+    function setLiveOverlay(text, show = true) {
+      const el = $("livePlaceholder");
+      if (!el) return;
+      el.textContent = text;
+      el.classList.toggle("hidden", !show);
+    }
+
     async function writeLiveControl(active, keepalive = false) {
       const cfg = getCfg();
       if (!cfg?.token) return;
       const fps = Number($("liveFpsSel")?.value || 10);
       const quality = $("liveQualitySel")?.value || "med";
-      const nowSec = Math.floor(Date.now() / 1000);
       const payload = {
         active: Boolean(active),
-        until: active ? nowSec + 45 : 0,
-        requested_at: liveRequestedAt || nowSec,
+        request_id: liveRequestId,
+        ttl: active ? 60 : 0,
         fps,
         quality
       };
@@ -2331,70 +2338,74 @@
       }).catch(() => {});
     }
 
-    async function runFrameFetchLoop() {
-      if (liveLoopRunning) return;
-      liveLoopRunning = true;
-      const canvas = $("liveCanvas");
-      const ctx = canvas.getContext("2d");
+    function scheduleNextImageFrame(delayMs) {
+      if (liveFrameTimer) clearTimeout(liveFrameTimer);
+      if (!liveActive || !liveTunnelBase || !liveTunnelToken) return;
+      liveFrameTimer = setTimeout(loadNextImageFrame, Math.max(10, delayMs));
+    }
 
-      while (liveActive && liveTunnelBase && liveTunnelToken) {
-        const t0 = performance.now();
-        const targetFps = Math.max(1, Number($("liveFpsSel")?.value || 10));
-        const frameUrl = `${liveTunnelBase}/frame.jpg?token=${encodeURIComponent(liveTunnelToken)}&t=${Date.now()}`;
-        try {
-          const res = await fetch(frameUrl, { cache: "no-store" });
-          if (!liveActive) break;
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const seq = Number(res.headers.get("X-Frame-Seq") || 0);
-          const blob = await res.blob();
-          const bitmap = await createImageBitmap(blob);
-          if (!liveActive) { bitmap.close(); break; }
+    // CORS-free sequential offscreen Image() preloader — never sends Authorization header to tunnel.
+    function loadNextImageFrame() {
+      if (!liveActive || !liveTunnelBase || !liveTunnelToken) return;
+      const t0 = performance.now();
+      const targetFps = Math.max(1, Number($("liveFpsSel")?.value || 10));
+      const frameUrl = `${liveTunnelBase}/frame.jpg?token=${encodeURIComponent(liveTunnelToken)}&t=${Date.now()}`;
+      const preloader = new Image();
 
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
+      preloader.onload = () => {
+        if (!liveActive) return;
+        const img = $("liveImg");
+        img.src = frameUrl;
+        img.classList.remove("hidden");
+        setLiveOverlay("", false);
+        liveErrCount = 0;
+        liveFrameCount += 1;
+
+        const now = performance.now();
+        liveFpsTimes.push(now);
+        while (liveFpsTimes.length > 0 && now - liveFpsTimes[0] > 2000) liveFpsTimes.shift();
+        const fpsVal = liveFpsTimes.length >= 2
+          ? ((liveFpsTimes.length - 1) * 1000 / Math.max(1, now - liveFpsTimes[0])).toFixed(1)
+          : targetFps.toFixed(1);
+        setLiveBadge(`LIVE · ${fpsVal} FPS · Frame #${liveFrameCount}`, true);
+
+        const elapsed = performance.now() - t0;
+        scheduleNextImageFrame((1000 / targetFps) - elapsed);
+      };
+
+      preloader.onerror = () => {
+        if (!liveActive) return;
+        liveErrCount += 1;
+        let host = liveTunnelBase;
+        try { host = new URL(liveTunnelBase).host; } catch {}
+        if (liveErrCount < 10) {
+          setLiveBadge(`RETRY ${liveErrCount}/10`, false);
+          if (liveFrameCount === 0) {
+            setLiveOverlay(`Tunnel ready (${host}), retrying frame load (${liveErrCount}/10)...`, true);
           }
-          ctx.drawImage(bitmap, 0, 0);
-          bitmap.close();
-
-          canvas.classList.remove("hidden");
-          $("livePlaceholder").classList.add("hidden");
+          scheduleNextImageFrame(600);
+        } else {
+          // After 10 retries, re-read live_meta.json and show clear diagnostics (ISP/DNS block check)
+          setLiveBadge("RECHECKING…", false);
+          setLiveOverlay(`Could not load frames from ${host} (possible mobile ISP/DNS block or tunnel reset). Re-checking live_meta.json...`, true);
           liveErrCount = 0;
-
-          if (seq !== liveLastSeq) {
-            liveLastSeq = seq;
-            const now = performance.now();
-            liveFpsTimes.push(now);
-            while (liveFpsTimes.length > 0 && now - liveFpsTimes[0] > 2000) liveFpsTimes.shift();
-            const fpsVal = liveFpsTimes.length >= 2
-              ? ((liveFpsTimes.length - 1) * 1000 / Math.max(1, now - liveFpsTimes[0])).toFixed(1)
-              : targetFps.toFixed(1);
-            setLiveBadge(`LIVE · ${fpsVal} FPS · Frame #${seq}`, true);
-          }
-
-          const elapsed = performance.now() - t0;
-          const waitMs = Math.max(10, (1000 / targetFps) - elapsed);
-          await new Promise((r) => setTimeout(r, waitMs));
-        } catch {
-          liveErrCount += 1;
-          if (!liveActive) break;
-          if (liveErrCount >= 5) {
-            // Tunnel may have reset — re-check live_meta.json automatically
-            setLiveBadge("RECONNECTING…", false);
-            liveErrCount = 0;
-            liveTunnelBase = "";
-            liveTunnelToken = "";
-            if (!liveMetaPollTimer) liveMetaPollTimer = setInterval(pollLiveTunnelMeta, 1000);
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 400));
+          liveTunnelBase = "";
+          liveTunnelToken = "";
+          if (!liveMetaPollTimer) liveMetaPollTimer = setInterval(pollLiveTunnelMeta, 1200);
         }
-      }
-      liveLoopRunning = false;
+      };
+
+      preloader.src = frameUrl;
     }
 
     async function pollLiveTunnelMeta() {
       if (!liveActive) return;
+      if (Date.now() - liveStartTimeMs > 30000 && !liveTunnelBase) {
+        setLiveBadge("TIMEOUT", false);
+        setLiveOverlay("Timed out waiting 30s for PC tunnel. Tap Start to retry.", true);
+        if (liveMetaPollTimer) { clearInterval(liveMetaPollTimer); liveMetaPollTimer = null; }
+        return;
+      }
       try {
         const cfg = getCfg();
         if (!cfg?.token) return;
@@ -2403,16 +2414,20 @@
         const mData = await mRes.json();
         if (!mData.content || mData.encoding !== "base64") return;
         const meta = JSON.parse(new TextDecoder().decode(base64ToUint8(mData.content)));
-        if (meta.mode === "tunnel" && meta.base_url && meta.token && Number(meta.session_ts || 0) >= (liveRequestedAt - 2)) {
+        // Strict request_id match — zero phone/PC clock comparison!
+        if (meta.mode === "tunnel" && meta.base_url && meta.token && meta.request_id === liveRequestId) {
           if (liveMetaPollTimer) { clearInterval(liveMetaPollTimer); liveMetaPollTimer = null; }
           liveTunnelBase = meta.base_url;
           liveTunnelToken = meta.token;
           liveErrCount = 0;
-          setLiveBadge("LIVE · Connecting…", true);
-          runFrameFetchLoop();
+          liveFrameCount = 0;
+          liveFpsTimes = [];
+          setLiveBadge("LOADING FRAME 1…", true);
+          setLiveOverlay("Tunnel ready, loading frame 1...", true);
+          loadNextImageFrame();
         }
       } catch {
-        // Retry on next 1s tick
+        // Retry on next tick
       }
     }
 
@@ -2430,23 +2445,24 @@
     async function startLiveView() {
       if (!getCfg()?.token) { toast("Configure GitHub in Settings first.", "err"); return; }
       liveActive = true;
-      liveRequestedAt = Date.now() / 1000;
+      liveRequestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      liveStartTimeMs = Date.now();
       liveTunnelBase = "";
       liveTunnelToken = "";
-      liveLastSeq = 0;
+      liveFrameCount = 0;
       liveFpsTimes = [];
       liveErrCount = 0;
-      $("liveCanvas").classList.add("hidden");
-      $("livePlaceholder").classList.remove("hidden");
-      $("livePlaceholder").textContent = "Starting live tunnel...";
+      const img = $("liveImg");
+      if (img) { img.src = ""; img.classList.add("hidden"); }
+      setLiveOverlay("Waiting for PC to start tunnel...", true);
       $("liveToggleBtn").textContent = "Stop";
       $("liveToggleBtn").classList.add("active");
-      setLiveBadge("CONNECTING…", false);
+      setLiveBadge("STARTING…", false);
 
       await writeLiveControl(true);
 
       if (liveMetaPollTimer) clearInterval(liveMetaPollTimer);
-      liveMetaPollTimer = setInterval(pollLiveTunnelMeta, 1000);
+      liveMetaPollTimer = setInterval(pollLiveTunnelMeta, 1200);
       pollLiveTunnelMeta();
 
       if (liveHeartbeatTimer) clearInterval(liveHeartbeatTimer);
@@ -2462,16 +2478,12 @@
       liveActive = false;
       liveTunnelBase = "";
       liveTunnelToken = "";
+      if (liveFrameTimer) { clearTimeout(liveFrameTimer); liveFrameTimer = null; }
       if (liveMetaPollTimer) { clearInterval(liveMetaPollTimer); liveMetaPollTimer = null; }
       if (liveHeartbeatTimer) { clearInterval(liveHeartbeatTimer); liveHeartbeatTimer = null; }
-      const canvas = $("liveCanvas");
-      if (canvas) {
-        canvas.classList.add("hidden");
-        const ctx = canvas.getContext("2d");
-        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
-      }
-      $("livePlaceholder").classList.remove("hidden");
-      $("livePlaceholder").textContent = "Stream stopped. Tap Start to reconnect.";
+      const img = $("liveImg");
+      if (img) { img.src = ""; img.classList.add("hidden"); }
+      setLiveOverlay("Stream stopped. Tap Start to reconnect.", true);
       $("liveToggleBtn").textContent = "Start";
       $("liveToggleBtn").classList.remove("active");
       setLiveBadge("PAUSED", false);
