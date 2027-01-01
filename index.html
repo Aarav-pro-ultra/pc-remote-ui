@@ -8,7 +8,8 @@
   <meta http-equiv="Expires" content="0" />
   <meta name="theme-color" content="#0b0f17" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <title>PC Remote</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0f17'/%3E%3Crect x='12' y='16' width='40' height='28' rx='6' fill='none' stroke='%2360a5fa' stroke-width='4'/%3E%3Ccircle cx='32' cy='30' r='5' fill='%2322c55e'/%3E%3Cpath d='M22 50h20' stroke='%2360a5fa' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <title>PC Remote v20.5</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -98,6 +99,20 @@
     .tag.w { background: rgba(245,158,11,.18); color: #fcd34d; }
     .tag.ai { background: rgba(139,92,246,.22); color: #ddd6fe; }
     .tag.er { background: rgba(239,68,68,.2); color: #fca5a5; }
+    .tag.v20 { background: linear-gradient(135deg, #3b82f6, #8b5cf6); color: #fff; font-size: .64rem; letter-spacing: .04em; }
+    .qc-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .qc-btn {
+      min-height: 48px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface-2);
+      color: var(--text); font-size: .82rem; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 5px;
+    }
+    .qc-btn:active { background: var(--accent-soft); border-color: var(--accent); color: #93c5fd; }
+    .tap-ripple {
+      position: absolute; width: 30px; height: 30px; border-radius: 999px;
+      border: 2px solid #60a5fa; background: rgba(96, 165, 250, 0.25);
+      transform: translate(-50%, -50%) scale(0.3); pointer-events: none;
+      animation: ripple .45s ease-out forwards;
+    }
+    @keyframes ripple { to { transform: translate(-50%, -50%) scale(1.6); opacity: 0; } }
     .pulse { width: 6px; height: 6px; border-radius: 999px; background: currentColor; animation: blink 1.1s infinite; }
     @keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
 
@@ -363,7 +378,7 @@
   <div class="app">
     <header class="topbar">
       <div class="brand"><span class="dot off" id="hbDot"></span><span>PC Remote</span></div>
-      <span class="tag m" style="font-size:.63rem;">v11</span>
+      <span class="tag v20">v20.5</span>
       <div class="topbar-spacer"></div>
       <span class="tag w hidden" id="topPend"><span class="pulse"></span><span id="topPendN">0</span></span>
       <button class="icon-btn" id="refreshBtn" title="Refresh">
@@ -468,6 +483,7 @@
             <div class="live-bar">
               <button class="pill on" id="liveStopBtn">Stop</button>
               <button class="pill" id="liveRestartBtn">Restart</button>
+              <button class="pill" id="liveTouchBtn" title="Tap/drag Live View to control PC mouse">Touch</button>
               <button class="pill" id="liveConsoleBtn">Chat</button>
               <select class="sel" id="liveFps">
                 <option value="5">5 FPS</option>
@@ -487,9 +503,26 @@
           </div>
         </section>
 
-        <!-- SYNC LOG -->
+        <!-- SYNC LOG & QUICK CONTROLS -->
         <section id="view-log" class="view hidden">
           <div class="pad-view">
+            <div class="panel">
+              <h3>Quick Remote Controls</h3>
+              <div class="qc-grid" id="qcGrid">
+                <button class="qc-btn" data-qc="screenshot">📸 Shot</button>
+                <button class="qc-btn" data-qc="status">💻 Status</button>
+                <button class="qc-btn" data-qc="playpause">⏯ Play</button>
+                <button class="qc-btn" data-qc="volume down">🔉 Vol-</button>
+                <button class="qc-btn" data-qc="volume up">🔊 Vol+</button>
+                <button class="qc-btn" data-qc="mute">🔇 Mute</button>
+                <button class="qc-btn" data-qc="unmute">🔈 Unmute</button>
+                <button class="qc-btn" data-qc="unblock_keyboard">⌨️ Unlock</button>
+                <button class="qc-btn" data-qc="lock">🔒 Lock</button>
+                <button class="qc-btn" data-qc="prefs">🧠 Prefs</button>
+                <button class="qc-btn" data-qc="mic_on">🎙️ Mic On</button>
+                <button class="qc-btn" data-qc="mic_off">⏹ Mic Off</button>
+              </div>
+            </div>
             <div class="panel">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
                 <h3 style="margin:0;">PC Status &amp; Last Sync</h3>
@@ -1146,10 +1179,15 @@
           let shot = "";
           if (e.screenshot_path) {
             const url = State.shotCache.get(e.screenshot_path);
-            shot = (url && url !== "loading") ? `<img class="b-shot" src="${url}" alt="PC Screen" />` : `<div class="muted" style="font-size:.76rem;margin-top:6px;">Loading screenshot…</div>`;
+            shot = (url && url !== "loading")
+              ? `<img class="b-shot" src="${url}" alt="PC Screen" /><div class="b-actions"><button class="pill" data-dlshot="${esc(e.screenshot_path)}">Save Image</button></div>`
+              : `<div class="muted" style="font-size:.76rem;margin-top:6px;">Loading screenshot…</div>`;
           }
+          const copyTxt = (e.reply || e.output || "").trim();
+          const copyBtn = (!isPend && copyTxt) ? `<button class="pill" data-copy="${esc(copyTxt)}">Copy</button>` : "";
           const acts = isPend ? `<div class="b-actions"><button class="pill danger" data-cancel="${esc(e.id)}">Stop</button></div>`
-            : (isErr || isCanc) ? `<div class="b-actions"><button class="pill" data-retry="${esc(e.command)}">Retry</button></div>` : "";
+            : (isErr || isCanc) ? `<div class="b-actions"><button class="pill" data-retry="${esc(e.command)}">Retry</button>${copyBtn}</div>`
+            : copyBtn ? `<div class="b-actions">${copyBtn}</div>` : "";
           const ts = e.executed_at ? new Date(e.executed_at).toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" }) : "";
           return `<div class="msg-group">
             <div class="bubble user">${esc(e.command)}</div>
@@ -1161,6 +1199,13 @@
         }).join("");
         box.querySelectorAll("[data-cancel]").forEach(b => b.onclick = () => this.cancelCommand(b.dataset.cancel));
         box.querySelectorAll("[data-retry]").forEach(b => b.onclick = () => this.sendRaw(b.dataset.retry));
+        box.querySelectorAll("[data-copy]").forEach(b => b.onclick = () => {
+          navigator.clipboard?.writeText(b.dataset.copy).then(() => UI.toast("Copied", "ok", 1400)).catch(() => {});
+        });
+        box.querySelectorAll("[data-dlshot]").forEach(b => b.onclick = async () => {
+          const f = await GitHubAPI.getFile(b.dataset.dlshot);
+          if (f && f.bytes) UI.downloadBytes(f.bytes, b.dataset.dlshot.split("/").pop(), "image/jpeg");
+        });
         if (nearBot || items.some(i => i.status === "sending" || i.status === "pending")) box.scrollTop = box.scrollHeight;
       },
 
@@ -1567,6 +1612,68 @@
     };
 
     // Live View
+    // Live View + Direct Touch-to-Mouse Control
+    let touchEnabled = false;
+    $("liveTouchBtn").onclick = () => {
+      touchEnabled = !touchEnabled;
+      $("liveTouchBtn").classList.toggle("on", touchEnabled);
+      $("liveCanvas").style.cursor = touchEnabled ? "crosshair" : "default";
+      $("liveCanvas").style.touchAction = touchEnabled ? "none" : "auto";
+      UI.toast(touchEnabled ? "Touch Mouse ON — tap, double-tap, or drag screen" : "Touch Mouse OFF", "info", 2200);
+    };
+    const sendMouse = (payload, clientX, clientY) => {
+      if (!LiveViewEngine.active || !LiveViewEngine.baseUrl || !LiveViewEngine.token) return;
+      if (clientX != null && clientY != null) {
+        const sr = $("liveStage").getBoundingClientRect();
+        const rp = document.createElement("div");
+        rp.className = "tap-ripple";
+        rp.style.left = `${clientX - sr.left}px`;
+        rp.style.top = `${clientY - sr.top}px`;
+        $("liveStage").appendChild(rp);
+        setTimeout(() => rp.remove(), 460);
+      }
+      fetch(`${LiveViewEngine.baseUrl}/mouse?token=${encodeURIComponent(LiveViewEngine.token)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      }).catch(() => {});
+    };
+    let ptStart = null, lastTapTs = 0;
+    const normCoords = (ev) => {
+      const r = $("liveCanvas").getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return {
+        x: Math.max(0, Math.min(1000, Math.round(((ev.clientX - r.left) / r.width) * 1000))),
+        y: Math.max(0, Math.min(1000, Math.round(((ev.clientY - r.top) / r.height) * 1000))),
+      };
+    };
+    $("liveCanvas").addEventListener("pointerdown", ev => {
+      if (!touchEnabled) return;
+      const c = normCoords(ev); if (!c) return;
+      ptStart = { ...c, cx: ev.clientX, cy: ev.clientY, ts: Date.now() };
+    });
+    $("liveCanvas").addEventListener("pointerup", ev => {
+      if (!touchEnabled || !ptStart) return;
+      const c = normCoords(ev); const st = ptStart; ptStart = null;
+      if (!c) return;
+      const dist = Math.hypot(ev.clientX - st.cx, ev.clientY - st.cy);
+      if (dist > 14) {
+        sendMouse({ action: "drag", x: st.x, y: st.y, end_x: c.x, end_y: c.y, duration: 0.3 }, ev.clientX, ev.clientY);
+      } else {
+        const now = Date.now();
+        const isDbl = (now - lastTapTs) < 300;
+        lastTapTs = now;
+        sendMouse({ action: isDbl ? "double" : "click", x: c.x, y: c.y }, ev.clientX, ev.clientY);
+      }
+    });
+
+    // Quick Remote Controls grid in Log tab
+    if ($("qcGrid")) {
+      $("qcGrid").querySelectorAll("[data-qc]").forEach(b => b.onclick = () => {
+        const cmd = b.dataset.qc;
+        ConsoleEngine.sendRaw(cmd, false);
+        UI.toast(`Sent: ${cmd}`, "ok", 1600);
+      });
+    }
+
     $("liveStopBtn").onclick = () => LiveViewEngine.active ? LiveViewEngine.stop(true) : LiveViewEngine.start(false);
     $("liveRestartBtn").onclick = () => LiveViewEngine.start(true);
     $("liveConsoleBtn").onclick = () => LiveViewEngine.toggleConsole();
