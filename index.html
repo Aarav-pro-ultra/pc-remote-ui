@@ -484,6 +484,8 @@
               <button class="pill on" id="liveStopBtn">Stop</button>
               <button class="pill" id="liveRestartBtn">Restart</button>
               <button class="pill" id="liveTouchBtn" title="Tap/drag Live View to control PC mouse">Touch</button>
+              <button class="pill" id="liveAudioBtn" title="Hear live PC speaker audio on phone">🔇 Audio</button>
+              <button class="pill" id="livePcMuteBtn" title="Mute/Unmute PC speakers">PC Mute</button>
               <button class="pill" id="liveConsoleBtn">Chat</button>
               <select class="sel" id="liveFps">
                 <option value="5">5 FPS</option>
@@ -939,6 +941,96 @@
       },
     };
 
+    // ── Live PC Speaker Audio Streamer (WASAPI Loopback → Phone, RAM only) ──
+    const AudioListenEngine = {
+      active: false, ws: null, ctx: null, nextTime: 0, sampleRate: 24000, pcMuted: false,
+      toggle() {
+        if (this.active) return this.stop();
+        if (!LiveViewEngine.active || !LiveViewEngine.baseUrl || !LiveViewEngine.token) {
+          UI.toast("Open Live View first to hear PC audio", "info", 2400);
+          return;
+        }
+        this.start();
+      },
+      start() {
+        this.stop();
+        const host = LiveViewEngine.baseUrl.replace(/^http/, "ws");
+        const url = `${host}/audio?token=${encodeURIComponent(LiveViewEngine.token)}`;
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          const ctx = new AudioCtx();
+          if (ctx.state === "suspended") ctx.resume().catch(() => {});
+          this.ctx = ctx;
+          this.nextTime = 0;
+          const ws = new WebSocket(url);
+          ws.binaryType = "arraybuffer";
+          this.ws = ws;
+          this.active = true;
+          $("liveAudioBtn").textContent = "🔊 Audio";
+          $("liveAudioBtn").classList.add("on");
+          ws.onmessage = ev => {
+            if (!this.active || this.ws !== ws) return;
+            if (typeof ev.data === "string") {
+              try {
+                const m = JSON.parse(ev.data);
+                if (m.sampleRate) this.sampleRate = m.sampleRate;
+              } catch {}
+              return;
+            }
+            const i16 = new Int16Array(ev.data);
+            if (!i16.length) return;
+            const buf = ctx.createBuffer(1, i16.length, this.sampleRate);
+            const ch = buf.getChannelData(0);
+            for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.connect(ctx.destination);
+            const now = ctx.currentTime;
+            if (this.nextTime < now + 0.02 || this.nextTime > now + 0.45) {
+              this.nextTime = now + 0.08;
+            }
+            src.start(this.nextTime);
+            this.nextTime += buf.duration;
+          };
+          ws.onerror = () => { UI.toast("PC audio stream unavailable", "err", 2200); this.stop(); };
+          ws.onclose = () => { if (this.active) this.stop(); };
+          UI.toast("Listening to PC speaker audio", "ok", 1800);
+        } catch (e) {
+          UI.toast(`Audio error: ${e.message}`, "err");
+          this.stop();
+        }
+      },
+      stop() {
+        this.active = false;
+        if (this.ws) { try { this.ws.onclose = null; this.ws.close(); } catch {} this.ws = null; }
+        if (this.ctx) { try { this.ctx.close(); } catch {} this.ctx = null; }
+        if ($("liveAudioBtn")) {
+          $("liveAudioBtn").textContent = "🔇 Audio";
+          $("liveAudioBtn").classList.remove("on");
+        }
+      },
+      async togglePcMute() {
+        if (!LiveViewEngine.active || !LiveViewEngine.baseUrl || !LiveViewEngine.token) {
+          ConsoleEngine.sendRaw(this.pcMuted ? "unmute" : "mute", false);
+          this.pcMuted = !this.pcMuted;
+          $("livePcMuteBtn").classList.toggle("danger", this.pcMuted);
+          $("livePcMuteBtn").textContent = this.pcMuted ? "PC Muted" : "PC Mute";
+          return;
+        }
+        const nextMute = !this.pcMuted;
+        try {
+          const r = await fetch(`${LiveViewEngine.baseUrl}/mute?token=${encodeURIComponent(LiveViewEngine.token)}`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ muted: nextMute }),
+          });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          this.pcMuted = nextMute;
+          $("livePcMuteBtn").classList.toggle("danger", this.pcMuted);
+          $("livePcMuteBtn").textContent = this.pcMuted ? "PC Muted" : "PC Mute";
+          UI.toast(this.pcMuted ? "PC speakers muted" : "PC speakers unmuted", "ok", 1600);
+        } catch (e) { UI.toast(`Mute failed: ${e.message}`, "err"); }
+      },
+    };
+
     // ── Hidden-Until-Requested Live Mic Passthrough (16 kHz Int16 PCM WSS) ──
     const MicEngine = {
       active: false, ws: null, stream: null, ctx: null, proc: null, wsUrl: "", lastHandledId: "",
@@ -1368,6 +1460,7 @@
         next();
       },
       stop(sig = true) {
+        AudioListenEngine.stop();
         const was = this.active; this.active = false; this.loopRunning = false; this.clear(); this.busyDecode = false;
         $("liveStopBtn").textContent = "Start"; $("liveStopBtn").classList.remove("on");
         this.setHud("idle", "STOPPED"); this.setPh("Stopped. Tap Start to stream.", true);
@@ -1713,6 +1806,8 @@
     }
 
     $("liveStopBtn").onclick = () => LiveViewEngine.active ? LiveViewEngine.stop(true) : LiveViewEngine.start(false);
+    $("liveAudioBtn").onclick = () => AudioListenEngine.toggle();
+    $("livePcMuteBtn").onclick = () => AudioListenEngine.togglePcMute();
     $("liveRestartBtn").onclick = () => LiveViewEngine.start(true);
     $("liveConsoleBtn").onclick = () => LiveViewEngine.toggleConsole();
     $("liveFps").onchange = () => LiveViewEngine.pushCfg();
