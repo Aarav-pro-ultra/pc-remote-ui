@@ -363,7 +363,7 @@
   <div class="app">
     <header class="topbar">
       <div class="brand"><span class="dot off" id="hbDot"></span><span>PC Remote</span></div>
-      <span class="tag m" style="font-size:.63rem;">v9</span>
+      <span class="tag m" style="font-size:.63rem;">v10</span>
       <div class="topbar-spacer"></div>
       <span class="tag w hidden" id="topPend"><span class="pulse"></span><span id="topPendN">0</span></span>
       <button class="icon-btn" id="refreshBtn" title="Refresh">
@@ -435,7 +435,12 @@
               <button class="pill" data-c="play kesariya">Play Song</button>
               <button class="pill" data-c="lock">Lock PC</button>
             </div>
+            <div class="hidden" id="mediaChipBar" style="display:flex;align-items:center;gap:8px;padding:6px 12px;background:var(--surface);border-top:1px solid var(--border);flex-shrink:0;">
+              <span class="tag ai" id="mediaChipLabel" style="max-width:85%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+              <button type="button" class="dots" id="mediaChipClear" style="width:28px;height:28px;font-size:.95rem;">✕</button>
+            </div>
             <form class="composer" id="termForm" autocomplete="off">
+              <button type="button" class="ai-toggle" id="attachBtn" title="Attach image / audio / 10-20s video" style="padding:0 10px;font-size:1.05rem;">📎</button>
               <button type="button" class="ai-toggle on" id="aiBtn">✨ AI</button>
               <input class="comp-in" id="cmdIn" placeholder="Tell your PC what to do..." />
               <button class="send-btn" type="submit" id="sendBtn" aria-label="Send">
@@ -517,6 +522,21 @@
 
   <button class="fab" id="fabBtn">+</button>
   <input type="file" id="uploadInput" class="hidden" />
+  <input type="file" id="mediaImgIn" accept="image/*" class="hidden" />
+  <input type="file" id="mediaAudIn" accept="audio/*" class="hidden" />
+  <input type="file" id="mediaVidIn" accept="video/*" class="hidden" />
+
+  <!-- Bottom Sheet: Ephemeral Media Attach -->
+  <div class="modal-bg hidden" id="mediaSheet">
+    <div class="modal">
+      <div class="mhead"><div><div class="mtitle">Attach Media (Temp Only)</div><div class="msub">Not saved anywhere — deleted right after your instruction runs.</div></div><button class="dots" data-x="mediaSheet">✕</button></div>
+      <div class="mbody">
+        <button class="sheet-item" id="pickImgBtn">🖼️ Image (auto-compressed)</button>
+        <button class="sheet-item" id="pickAudBtn">🎵 Audio (up to 70 MB)</button>
+        <button class="sheet-item" id="pickVidBtn">🎬 Video (10–20s, up to 70 MB)</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Bottom Sheet: New Item -->
   <div class="modal-bg hidden" id="fabSheet">
@@ -751,6 +771,134 @@
       },
     };
 
+    // ── Ephemeral Media Helper (Auto-Validate, Compress >70MB, Zero Save) ────
+    const MediaHelper = {
+      pending: null, // { blob, name, kind, mime, duration }
+      MAX_BYTES: 70 * 1024 * 1024,
+      GH_SAFE_BYTES: 18 * 1024 * 1024,
+
+      clear() {
+        this.pending = null;
+        $("mediaChipBar").classList.add("hidden");
+        $("mediaChipLabel").textContent = "";
+      },
+      showChip() {
+        if (!this.pending) return this.clear();
+        const p = this.pending;
+        const icon = p.kind === "image" ? "🖼️" : p.kind === "audio" ? "🎵" : "🎬";
+        const durTxt = p.duration ? ` · ${Math.round(p.duration)}s` : "";
+        $("mediaChipLabel").textContent = `${icon} ${p.name}${durTxt} · ${fmtBytes(p.blob.size)}`;
+        $("mediaChipBar").classList.remove("hidden");
+      },
+      async compressImage(file) {
+        if (file.size <= 1.5 * 1024 * 1024) return file;
+        const bmp = await createImageBitmap(file);
+        const maxW = 1600;
+        const scale = bmp.width > maxW ? (maxW / bmp.width) : 1;
+        const cv = document.createElement("canvas");
+        cv.width = Math.max(1, Math.round(bmp.width * scale));
+        cv.height = Math.max(1, Math.round(bmp.height * scale));
+        cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
+        bmp.close();
+        const blob = await new Promise(r => cv.toBlob(r, "image/jpeg", 0.78));
+        return blob || file;
+      },
+      getVideoDuration(file) {
+        return new Promise((res, rej) => {
+          const v = document.createElement("video");
+          v.preload = "metadata";
+          const url = URL.createObjectURL(file);
+          v.onloadedmetadata = () => { URL.revokeObjectURL(url); res(v.duration || 0); };
+          v.onerror = () => { URL.revokeObjectURL(url); rej(new Error("Unreadable video")); };
+          v.src = url;
+        });
+      },
+      async compressVideo(file, targetBytes) {
+        const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus") ? "video/webm;codecs=vp8,opus"
+          : MediaRecorder.isTypeSupported("video/webm") ? "video/webm" : "";
+        if (!mime) throw new Error("Browser cannot compress video here; pick a smaller clip.");
+        const v = document.createElement("video");
+        const url = URL.createObjectURL(file);
+        v.src = url; v.muted = false; v.playsInline = true;
+        await new Promise((res, rej) => { v.onloadedmetadata = res; v.onerror = rej; });
+        const dur = Math.min(20, Math.max(1, v.duration || 15));
+        const maxW = 854, sc = v.videoWidth > maxW ? (maxW / v.videoWidth) : 1;
+        const cv = document.createElement("canvas");
+        cv.width = Math.max(2, Math.round(v.videoWidth * sc));
+        cv.height = Math.max(2, Math.round(v.videoHeight * sc));
+        const ctx = cv.getContext("2d");
+        const stream = cv.captureStream(24);
+        const bps = Math.max(300000, Math.min(3500000, Math.floor((targetBytes * 8 * 0.75) / dur)));
+        const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bps });
+        const chunks = [];
+        rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+        UI.toast("Compressing video…", "info", 4000);
+        const done = new Promise(r => { rec.onstop = r; });
+        rec.start(250);
+        v.play().catch(() => {});
+        let raf = 0;
+        const draw = () => { if (!v.paused && !v.ended) { ctx.drawImage(v, 0, 0, cv.width, cv.height); raf = requestAnimationFrame(draw); } };
+        draw();
+        await new Promise(r => {
+          const to = setTimeout(r, dur * 1000 + 300);
+          v.onended = () => { clearTimeout(to); r(); };
+        });
+        cancelAnimationFrame(raf);
+        rec.stop();
+        await done;
+        URL.revokeObjectURL(url);
+        return new Blob(chunks, { type: "video/webm" });
+      },
+      async select(file, kind) {
+        if (!file) return;
+        try {
+          if (kind === "image") {
+            const blob = await this.compressImage(file);
+            this.pending = { blob, name: file.name.replace(/\.[^.]+$/, "") + (blob.type === "image/jpeg" ? ".jpg" : extOf(file.name) || ".jpg"), kind: "image", mime: blob.type || "image/jpeg", duration: 0 };
+          } else if (kind === "audio") {
+            if (file.size > this.MAX_BYTES) return UI.toast("Audio exceeds 70 MB limit", "err");
+            this.pending = { blob: file, name: file.name, kind: "audio", mime: file.type || "audio/mpeg", duration: 0 };
+          } else {
+            const dur = await this.getVideoDuration(file);
+            if (dur > 21) return UI.toast(`Video must be 10–20s (yours is ${Math.round(dur)}s)`, "err", 4000);
+            let blob = file;
+            const liveReady = LiveViewEngine.active && LiveViewEngine.baseUrl && LiveViewEngine.token;
+            const cap = liveReady ? this.MAX_BYTES : this.GH_SAFE_BYTES;
+            if (blob.size > cap) {
+              blob = await this.compressVideo(file, cap);
+              if (blob.size > this.MAX_BYTES) return UI.toast("Still over 70 MB after compression", "err");
+            }
+            const nm = blob === file ? file.name : (file.name.replace(/\.[^.]+$/, "") + ".webm");
+            this.pending = { blob, name: nm, kind: "video", mime: blob.type || "video/mp4", duration: dur };
+          }
+          this.showChip();
+          if (!$("cmdIn").value.trim()) $("cmdIn").placeholder = kind === "image" ? "e.g. Show this image for 5s and close" : kind === "audio" ? "e.g. Play this audio for 10s" : "e.g. Play this video fullscreen";
+        } catch (e) { UI.toast(`Media error: ${e.message}`, "err"); }
+      },
+      async uploadPending() {
+        const p = this.pending;
+        if (!p) return null;
+        // Fast path: direct ephemeral upload over active Live View tunnel (up to 70 MB, ZERO GitHub storage!)
+        if (LiveViewEngine.active && LiveViewEngine.baseUrl && LiveViewEngine.token) {
+          UI.toast(`Sending ${p.kind} directly (${fmtBytes(p.blob.size)})…`, "info", 3000);
+          const u = `${LiveViewEngine.baseUrl}/media?token=${encodeURIComponent(LiveViewEngine.token)}&name=${encodeURIComponent(p.name)}&kind=${encodeURIComponent(p.kind)}`;
+          const r = await fetch(u, { method: "POST", body: p.blob });
+          if (!r.ok) throw new Error(`Tunnel media upload HTTP ${r.status}`);
+          const d = await r.json();
+          return { media_id: d.media_id, media_name: p.name, media_kind: p.kind };
+        }
+        // Fallback when Live View is off: temporary GitHub file (PC deletes it immediately after fetching!)
+        if (p.blob.size > this.GH_SAFE_BYTES) {
+          throw new Error("Open Live View first to send files over 18 MB (direct 70 MB transfer).");
+        }
+        UI.toast(`Uploading temp ${p.kind} (${fmtBytes(p.blob.size)})…`, "info", 3500);
+        const buf = new Uint8Array(await p.blob.arrayBuffer());
+        const rp = `uploads/ephem_${Date.now()}_${p.name.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+        await GitHubAPI.putFile(rp, bytesToB64(buf), `Temp ephemeral ${p.kind}`);
+        return { media_repo_path: rp, media_name: p.name, media_kind: p.kind };
+      },
+    };
+
     // ── Chat-Style AI Console Engine ─────────────────────────────────────────
     const ConsoleEngine = {
       autoPollTimer: null,
@@ -933,19 +1081,26 @@
 
       async sendRaw(cmd, aiMode = State.aiMode, sessionId = State.activeConsoleId) {
         if (!State.ready()) { UI.toast("Connect GitHub in Settings first", "err"); UI.openModal("settingsModal"); return; }
+        const hasMedia = !!MediaHelper.pending;
+        const label = hasMedia ? `${cmd || `Show ${MediaHelper.pending.kind} for 5s`} [📎 ${MediaHelper.pending.name}]` : cmd;
         const id = uid("cli");
         this.inputHist.unshift(cmd); if (this.inputHist.length > 30) this.inputHist.pop(); this.histIdx = -1;
         State.pendingIds.add(id);
-        State.optimisticCmds.set(id, { id, session_id: sessionId, command: cmd, status: "sending", sent_at: Date.now(), executed_at: new Date().toISOString() });
+        State.optimisticCmds.set(id, { id, session_id: sessionId, command: label, status: "sending", sent_at: Date.now(), executed_at: new Date().toISOString() });
         UI.updateBadges(); this.render(true);
         try {
-          await GitHubAPI.queueActions([{ id, type: "custom_cli", command: cmd, ai_mode: aiMode, session_id: sessionId, created_at: new Date().toISOString() }], `CLI: ${cmd.slice(0, 50)}`);
+          let extra = {};
+          if (hasMedia) {
+            extra = await MediaHelper.uploadPending();
+            MediaHelper.clear();
+          }
+          await GitHubAPI.queueActions([{ id, type: "custom_cli", command: cmd || label, ai_mode: hasMedia ? true : aiMode, session_id: sessionId, created_at: new Date().toISOString(), ...extra }], `CLI: ${label.slice(0, 50)}`);
           const o = State.optimisticCmds.get(id); if (o) o.status = "pending";
           UI.updateBadges(); this.render(true);
           this.ensureAutoPoll();
         } catch (err) {
           State.pendingIds.delete(id);
-          State.optimisticCmds.set(id, { id, session_id: sessionId, command: cmd, status: "error", ai_source: "error", reply: String(err), executed_at: new Date().toISOString() });
+          State.optimisticCmds.set(id, { id, session_id: sessionId, command: label, status: "error", ai_source: "error", reply: String(err), executed_at: new Date().toISOString() });
           UI.updateBadges(); this.render(true);
         }
       },
@@ -1300,7 +1455,15 @@
     $("saveCfgBtn").onclick = () => { State.saveCfg({ owner: $("cfgOwner").value.trim(), repo: $("cfgRepo").value.trim(), branch: $("cfgBranch").value.trim() || "main", token: $("cfgToken").value.trim() }); UI.closeModal("settingsModal"); DriveEngine.loadAll(true); };
     $("wipeCfgBtn").onclick = () => { State.saveCfg({ owner:"", repo:"pc-sync-vault", branch:"main", token:"" }); UI.closeModal("settingsModal"); UI.toast("Cleared", "info"); };
 
-    // Console
+    // Console & Ephemeral Media Attach
+    $("attachBtn").onclick = () => UI.openModal("mediaSheet");
+    $("pickImgBtn").onclick = () => { UI.closeModal("mediaSheet"); $("mediaImgIn").click(); };
+    $("pickAudBtn").onclick = () => { UI.closeModal("mediaSheet"); $("mediaAudIn").click(); };
+    $("pickVidBtn").onclick = () => { UI.closeModal("mediaSheet"); $("mediaVidIn").click(); };
+    $("mediaImgIn").onchange = e => { const f = e.target.files[0]; e.target.value = ""; MediaHelper.select(f, "image"); };
+    $("mediaAudIn").onchange = e => { const f = e.target.files[0]; e.target.value = ""; MediaHelper.select(f, "audio"); };
+    $("mediaVidIn").onchange = e => { const f = e.target.files[0]; e.target.value = ""; MediaHelper.select(f, "video"); };
+    $("mediaChipClear").onclick = () => MediaHelper.clear();
     $("consoleSel").onchange = e => { State.activeConsoleId = e.target.value; State.saveConsoles(); ConsoleEngine.render(true); };
     $("newConsoleBtn").onclick = () => ConsoleEngine.newConsole();
     $("clearMemBtn").onclick = () => ConsoleEngine.clearMemory();
@@ -1312,7 +1475,7 @@
     $("termForm").onsubmit = e => {
       e.preventDefault();
       const v = $("cmdIn").value.trim();
-      if (!v) { if (State.pendingIds.size > 0) ConsoleEngine.cancelCommand([...State.pendingIds][0] || "*"); return; }
+      if (!v && !MediaHelper.pending) { if (State.pendingIds.size > 0) ConsoleEngine.cancelCommand([...State.pendingIds][0] || "*"); return; }
       $("cmdIn").value = ""; UI.updateBadges(); ConsoleEngine.sendRaw(v);
     };
 
