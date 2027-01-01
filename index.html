@@ -9,7 +9,7 @@
   <meta name="theme-color" content="#0b0f17" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0f17'/%3E%3Crect x='12' y='16' width='40' height='28' rx='6' fill='none' stroke='%2360a5fa' stroke-width='4'/%3E%3Ccircle cx='32' cy='30' r='5' fill='%2322c55e'/%3E%3Cpath d='M22 50h20' stroke='%2360a5fa' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E" />
-  <title>PC Remote v20.5</title>
+  <title>PC Remote v21.0</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -267,6 +267,11 @@
       background: #05070b; overflow: hidden;
     }
     .live-stage canvas { max-width: 100%; max-height: 100%; width: auto; height: auto; display: block; }
+    .live-cursor {
+      position: absolute; left: 0; top: 0; width: 16px; height: 22px;
+      pointer-events: none; z-index: 4; will-change: transform;
+      filter: drop-shadow(0 1px 1px rgba(0,0,0,0.55));
+    }
     .live-ph { padding: 20px; text-align: center; color: var(--muted); font-size: .9rem; line-height: 1.45; }
     .live-hud {
       position: absolute; top: 10px; left: 10px; display: inline-flex; align-items: center; gap: 6px;
@@ -378,7 +383,7 @@
   <div class="app">
     <header class="topbar">
       <div class="brand"><span class="dot off" id="hbDot"></span><span>PC Remote</span></div>
-      <span class="tag v20">v20.5</span>
+      <span class="tag v20">v21.0</span>
       <div class="topbar-spacer"></div>
       <span class="tag w hidden" id="topPend"><span class="pulse"></span><span id="topPendN">0</span></span>
       <button class="icon-btn" id="refreshBtn" title="Refresh">
@@ -479,6 +484,7 @@
               <div class="live-hud" id="liveHud"><span class="ld"></span><span id="liveHudTxt">IDLE</span></div>
               <div class="live-ph" id="livePh">Starting live stream...</div>
               <canvas id="liveCanvas" class="hidden"></canvas>
+              <div id="liveCursor" class="live-cursor hidden" aria-hidden="true"><svg viewBox="0 0 16 22" width="16" height="22"><path d="M1 1 L1 18 L5 14 L8.5 21 L11 19.8 L7.5 13 L13 13 Z" fill="#fff" stroke="#000" stroke-width="1.3" stroke-linejoin="round"/></svg></div>
             </div>
             <div class="live-bar">
               <button class="pill on" id="liveStopBtn">Stop</button>
@@ -1328,24 +1334,70 @@
       },
     };
 
-    // ── Live View Engine (Binary WSS 60 FPS, Zero-Commit /ping HB!) ──────────
+    // ── Live View Engine (v21.0: Dirty-Rect Delta + Cursor Overlay + ACK-Paced WSS) ──
     const LiveViewEngine = {
       active: false, consoleOpen: false, requestId: "", baseUrl: "", wsUrl: "", token: "", ws: null,
-      fps: 30, quality: "med", hbTimer: null, waitTimer: null, stallTimer: null,
-      loopRunning: false, rafId: null, busyDecode: false, lastFrameAt: 0, lastSeq: 0, frameTimes: [], autoRetries: 0,
+      fps: 30, quality: "med", hbTimer: null, waitTimer: null, stallTimer: null, wsRetryTimer: null,
+      loopRunning: false, httpActive: false, ctx: null, hasKey: false, decoding: false, frameQueue: [],
+      lastFrameAt: 0, lastSeq: 0, frameTimes: [], autoRetries: 0, modeLabel: "WS",
+      cursorNorm: { x: 65535, y: 65535 }, lastKb: 0,
 
+      getCtx() {
+        if (!this.ctx) {
+          const cv = $("liveCanvas");
+          try { this.ctx = cv.getContext("2d", { alpha: false, desynchronized: true }) || cv.getContext("2d"); }
+          catch { this.ctx = cv.getContext("2d"); }
+        }
+        return this.ctx;
+      },
       setHud(mode, txt) {
         const h = $("liveHud"); h.classList.remove("on", "wait");
         if (mode === "on") h.classList.add("on"); if (mode === "wait") h.classList.add("wait");
         $("liveHudTxt").textContent = txt;
       },
-      setPh(msg, show = true) { $("livePh").textContent = msg; $("livePh").classList.toggle("hidden", !show); $("liveCanvas").classList.toggle("hidden", show); },
+      setPh(msg, show = true) {
+        $("livePh").textContent = msg; $("livePh").classList.toggle("hidden", !show);
+        $("liveCanvas").classList.toggle("hidden", show);
+        if (show) $("liveCursor").classList.add("hidden");
+      },
+      updateCursor(cxNorm, cyNorm) {
+        if (cxNorm != null && cyNorm != null) { this.cursorNorm.x = cxNorm; this.cursorNorm.y = cyNorm; }
+        const cur = $("liveCursor"), cv = $("liveCanvas"), st = $("liveStage");
+        if (!this.active || cv.classList.contains("hidden") || this.cursorNorm.x > 10000 || this.cursorNorm.y > 10000) {
+          cur.classList.add("hidden"); return;
+        }
+        const cr = cv.getBoundingClientRect(), sr = st.getBoundingClientRect();
+        if (cr.width <= 0 || cr.height <= 0) { cur.classList.add("hidden"); return; }
+        const x = (cr.left - sr.left) + (this.cursorNorm.x / 10000) * cr.width;
+        const y = (cr.top - sr.top) + (this.cursorNorm.y / 10000) * cr.height;
+        cur.classList.remove("hidden");
+        cur.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+      },
       clear() {
         if (this.hbTimer) { clearInterval(this.hbTimer); this.hbTimer = null; }
         if (this.waitTimer) { clearTimeout(this.waitTimer); this.waitTimer = null; }
         if (this.stallTimer) { clearInterval(this.stallTimer); this.stallTimer = null; }
-        if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = null; }
+        if (this.wsRetryTimer) { clearInterval(this.wsRetryTimer); this.wsRetryTimer = null; }
+        this.frameQueue = []; this.decoding = false; this.hasKey = false; this.httpActive = false;
         if (this.ws) { try { this.ws.onclose = null; this.ws.onerror = null; this.ws.onmessage = null; this.ws.close(); } catch {} this.ws = null; }
+        $("liveCursor").classList.add("hidden");
+      },
+      sendAck(seq, flags = 0) {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        const buf = new ArrayBuffer(8), dv = new DataView(buf);
+        const now = Date.now();
+        const rxFps = this.frameTimes.length > 1 ? Math.min(255, Math.round((this.frameTimes.length - 1) / Math.max(0.05, (now - this.frameTimes[0]) / 1000))) : 0;
+        dv.setUint8(0, 1); dv.setUint32(1, seq >>> 0, false); dv.setUint8(5, rxFps); dv.setUint16(6, flags & 0xffff, false);
+        try { this.ws.send(buf); } catch {}
+      },
+      recordFrame(kb, tag) {
+        const now = Date.now();
+        this.lastFrameAt = now; this.lastSeq++; this.lastKb = kb; this.modeLabel = tag;
+        this.frameTimes.push(now);
+        while (this.frameTimes.length && now - this.frameTimes[0] > 2000) this.frameTimes.shift();
+        const fps = this.frameTimes.length > 1 ? Math.round((this.frameTimes.length - 1) / Math.max(0.05, (now - this.frameTimes[0]) / 1000)) : this.fps;
+        this.setPh("", false);
+        this.setHud("on", `${tag} · ${fps} FPS · ${kb < 1 ? kb.toFixed(1) : Math.round(kb)}KB`);
       },
       async writeCtrl(active, restart = false) {
         if (!State.ready()) return;
@@ -1353,7 +1405,7 @@
       },
       start(forceRestart = false) {
         if (!State.ready()) { UI.toast("Connect GitHub in Settings first", "err"); UI.openModal("settingsModal"); return; }
-        this.clear(); this.loopRunning = false; this.busyDecode = false; this.active = true;
+        this.clear(); this.loopRunning = false; this.active = true;
         this.baseUrl = ""; this.wsUrl = ""; this.token = ""; this.lastFrameAt = 0; this.lastSeq = 0; this.frameTimes = [];
         this.requestId = uid("live"); this.fps = parseInt($("liveFps").value, 10) || 30; this.quality = $("liveQual").value || "med";
         if (!forceRestart) this.autoRetries = 0;
@@ -1398,77 +1450,203 @@
         this.waitTimer = setTimeout(pollMeta, 700);
       },
       handleStall(reason) {
-        if (!this.active || State.activeView !== "live") return;
+        if (!this.active || State.activeView !== "live" || document.hidden) return;
         if (this.autoRetries < 3) { this.autoRetries++; UI.toast(`${reason} — retrying (${this.autoRetries}/3)`, "info"); this.start(true); }
         else { this.stop(false); this.setHud("idle", "STALLED"); this.setPh(`${reason}. Tap Restart.`, true); }
       },
-      drawBm(bm, kb) {
-        const cv = $("liveCanvas"), ctx = cv.getContext("2d"), now = Date.now();
-        this.lastFrameAt = now; this.lastSeq++; this.frameTimes.push(now);
-        while (this.frameTimes.length && now - this.frameTimes[0] > 2000) this.frameTimes.shift();
-        const fps = this.frameTimes.length > 1 ? ((this.frameTimes.length - 1) / ((now - this.frameTimes[0]) / 1000)).toFixed(0) : this.fps;
-        if (this.rafId) cancelAnimationFrame(this.rafId);
-        this.rafId = requestAnimationFrame(() => {
-          if (!this.active) { try { bm.close(); } catch {} return; }
-          if (cv.width !== bm.width || cv.height !== bm.height) { cv.width = bm.width; cv.height = bm.height; }
-          ctx.drawImage(bm, 0, 0); try { bm.close(); } catch {}
-          this.setPh("", false); this.setHud("on", `LIVE · ${fps} FPS · ${kb}KB`);
-        });
+      parsePacket(ab) {
+        const dv = new DataView(ab), len = ab.byteLength;
+        if (len < 1) return null;
+        const tp = dv.getUint8(0);
+        // Backwards compatibility: if older backend ignores ?proto=2 and sends raw JPEG (0xFF 0xD8 0xFF)
+        if (len >= 3 && tp === 0xff && dv.getUint8(1) === 0xd8 && dv.getUint8(2) === 0xff) {
+          return { type: 0, kb: len / 1024, blob: new Blob([ab], { type: "image/jpeg" }) };
+        }
+        if (tp === 4) return { type: 4 }; // 1-byte keepalive
+        if (tp === 3 && len >= 9) {
+          return { type: 3, seq: dv.getUint32(1, false), cx: dv.getUint16(5, false), cy: dv.getUint16(7, false) };
+        }
+        if (tp === 1 && len >= 17) {
+          const seq = dv.getUint32(1, false), w = dv.getUint16(5, false), h = dv.getUint16(7, false);
+          const cx = dv.getUint16(9, false), cy = dv.getUint16(11, false), jlen = dv.getUint32(13, false);
+          if (17 + jlen > len) return null;
+          return { type: 1, seq, w, h, cx, cy, kb: len / 1024, blob: new Blob([new Uint8Array(ab, 17, jlen)], { type: "image/jpeg" }) };
+        }
+        if (tp === 2 && len >= 15) {
+          const seq = dv.getUint32(1, false), w = dv.getUint16(5, false), h = dv.getUint16(7, false);
+          const cx = dv.getUint16(9, false), cy = dv.getUint16(11, false), count = dv.getUint16(13, false);
+          let off = 15; const rects = [];
+          for (let i = 0; i < count; i++) {
+            if (off + 12 > len) return null;
+            const x = dv.getUint16(off, false), y = dv.getUint16(off + 2, false);
+            const rw = dv.getUint16(off + 4, false), rh = dv.getUint16(off + 6, false);
+            const jlen = dv.getUint32(off + 8, false); off += 12;
+            if (off + jlen > len) return null;
+            rects.push({ x, y, rw, rh, blob: new Blob([new Uint8Array(ab, off, jlen)], { type: "image/jpeg" }) });
+            off += jlen;
+          }
+          return { type: 2, seq, w, h, cx, cy, kb: len / 1024, rects };
+        }
+        return null;
       },
-      startWs() {
-        this.loopRunning = true; this.lastFrameAt = Date.now(); let got = false;
-        this.stallTimer = setInterval(() => { if (this.active && this.loopRunning && Date.now() - this.lastFrameAt > 12000) this.handleStall("Stream stalled"); }, 2500);
-        const fb = () => { if (this.active && this.loopRunning) { if (this.ws) { try { this.ws.close(); } catch {} this.ws = null; } this.startHttp(); } };
+      async drainQueue() {
+        if (this.decoding || !this.active) return;
+        this.decoding = true;
+        const cv = $("liveCanvas"), ctx = this.getCtx();
         try {
-          const ws = new WebSocket(this.wsUrl); ws.binaryType = "blob"; this.ws = ws;
-          const wt = setTimeout(() => { if (!got && this.ws === ws) fb(); }, 5500);
-          ws.onopen = () => { try { ws.send(JSON.stringify({ fps: this.fps, quality: this.quality })); } catch {} };
+          while (this.active && this.frameQueue.length > 0) {
+            const item = this.frameQueue.shift();
+            if (item.type === 0) {
+              // Legacy raw JPEG frame: drop stale frames if more already queued
+              if (this.frameQueue.length > 0) continue;
+              let bm = null;
+              try {
+                bm = await createImageBitmap(item.blob);
+                if (!this.active) { bm.close(); break; }
+                if (cv.width !== bm.width || cv.height !== bm.height) { cv.width = bm.width; cv.height = bm.height; }
+                ctx.drawImage(bm, 0, 0);
+                this.recordFrame(item.kb, "WS");
+              } catch {} finally { if (bm) try { bm.close(); } catch {} }
+              continue;
+            }
+            if (item.type === 1) {
+              let bm = null;
+              try {
+                bm = await createImageBitmap(item.blob);
+                if (!this.active) { bm.close(); break; }
+                const resized = (cv.width !== item.w || cv.height !== item.h);
+                if (resized) { cv.width = item.w; cv.height = item.h; }
+                ctx.drawImage(bm, 0, 0, item.w, item.h);
+                this.hasKey = true;
+                this.recordFrame(item.kb, "KEY");
+                this.updateCursor(item.cx, item.cy);
+                this.sendAck(item.seq, 0);
+              } catch {
+                this.sendAck(item.seq, 1);
+              } finally { if (bm) try { bm.close(); } catch {} }
+              continue;
+            }
+            if (item.type === 2) {
+              if (!this.hasKey || cv.width !== item.w || cv.height !== item.h) {
+                this.sendAck(item.seq, 1); continue;
+              }
+              let bms = [];
+              try {
+                bms = await Promise.all(item.rects.map(r => createImageBitmap(r.blob)));
+                if (!this.active) break;
+                for (let i = 0; i < bms.length; i++) {
+                  const r = item.rects[i];
+                  ctx.drawImage(bms[i], r.x, r.y, r.rw, r.rh);
+                }
+                this.recordFrame(item.kb, "DLT");
+                this.updateCursor(item.cx, item.cy);
+                this.sendAck(item.seq, 0);
+              } catch {
+                this.sendAck(item.seq, 1);
+              } finally {
+                for (const b of bms) if (b) try { b.close(); } catch {}
+              }
+            }
+          }
+        } finally {
+          this.decoding = false;
+        }
+      },
+      startWs(isRetry = false) {
+        if (!this.active) return;
+        this.loopRunning = true;
+        if (!isRetry) this.lastFrameAt = Date.now();
+        if (this.ws) { try { this.ws.onclose = null; this.ws.onerror = null; this.ws.onmessage = null; this.ws.close(); } catch {} this.ws = null; }
+        this.frameQueue = []; this.hasKey = false; this.decoding = false;
+        if (!this.stallTimer) {
+          this.stallTimer = setInterval(() => {
+            if (this.active && this.loopRunning && !document.hidden && Date.now() - this.lastFrameAt > 14000) this.handleStall("Stream stalled");
+          }, 2500);
+        }
+        let got = false;
+        const fb = () => {
+          if (!this.active || !this.loopRunning) return;
+          if (this.ws) { try { this.ws.onclose = null; this.ws.onerror = null; this.ws.close(); } catch {} this.ws = null; }
+          if (!this.httpActive) this.startHttp();
+          // Never stay trapped on slow ~2.8 FPS HTTP polling — retry WSS every 5s!
+          if (!this.wsRetryTimer) {
+            this.wsRetryTimer = setInterval(() => {
+              if (this.active && this.loopRunning && !this.ws && !document.hidden) this.startWs(true);
+            }, 5000);
+          }
+        };
+        try {
+          const url = this.wsUrl + (this.wsUrl.includes("?") ? "&" : "?") + "proto=2";
+          const ws = new WebSocket(url); ws.binaryType = "arraybuffer"; this.ws = ws;
+          const wt = setTimeout(() => { if (!got && this.ws === ws) fb(); }, isRetry ? 4500 : 9000);
+          ws.onopen = () => {
+            try { ws.send(JSON.stringify({ proto: 2, fps: this.fps, quality: this.quality, paused: !!document.hidden })); } catch {}
+          };
           ws.onmessage = ev => {
-            if (!this.active || this.ws !== ws || !(ev.data instanceof Blob)) return;
-            got = true; clearTimeout(wt);
-            if (this.busyDecode) return;
-            this.busyDecode = true;
-            const kb = Math.round(ev.data.size / 1024);
-            createImageBitmap(ev.data).then(bm => {
-              this.busyDecode = false;
-              this.drawBm(bm, kb);
-            }).catch(() => {
-              this.busyDecode = false;
-            });
+            if (!this.active || this.ws !== ws || !(ev.data instanceof ArrayBuffer)) return;
+            const pkt = this.parsePacket(ev.data); if (!pkt) return;
+            if (!got) {
+              got = true; clearTimeout(wt);
+              this.httpActive = false;
+              if (this.wsRetryTimer) { clearInterval(this.wsRetryTimer); this.wsRetryTimer = null; }
+            }
+            if (pkt.type === 4) { this.lastFrameAt = Date.now(); return; }
+            if (pkt.type === 3) { this.lastFrameAt = Date.now(); this.updateCursor(pkt.cx, pkt.cy); return; }
+            if (pkt.type === 1) {
+              // Full keyframe supersedes any stale queued frames before it
+              this.frameQueue = [pkt];
+            } else if (pkt.type === 0) {
+              this.frameQueue = [pkt];
+            } else {
+              this.frameQueue.push(pkt);
+            }
+            this.drainQueue();
           };
           ws.onerror = () => { clearTimeout(wt); if (!got) fb(); };
-          ws.onclose = () => { clearTimeout(wt); if (this.active && this.loopRunning && this.ws === ws) { if (!got) fb(); else setTimeout(() => { if (this.active && this.loopRunning) this.startWs(); }, 600); } };
+          ws.onclose = () => {
+            clearTimeout(wt);
+            if (!this.active || !this.loopRunning || this.ws !== ws) return;
+            this.ws = null;
+            if (!got) fb();
+            else setTimeout(() => { if (this.active && this.loopRunning && !this.ws) this.startWs(false); }, 500);
+          };
         } catch { fb(); }
       },
       startHttp() {
-        const cv = $("liveCanvas"), ctx = cv.getContext("2d"); let err = 0;
+        if (this.httpActive) return;
+        this.httpActive = true;
+        const cv = $("liveCanvas"), ctx = this.getCtx(); let err = 0;
         const next = () => {
-          if (!this.active || !this.loopRunning || this.ws) return;
+          if (!this.active || !this.loopRunning || !this.httpActive) return;
           const t0 = performance.now(), img = new Image(); img.decoding = "async";
           img.onload = () => {
-            if (!this.active || !this.loopRunning || this.ws) return;
+            if (!this.active || !this.loopRunning || !this.httpActive) return;
             err = 0; const now = Date.now(); this.lastFrameAt = now; this.frameTimes.push(now);
             while (this.frameTimes.length && now - this.frameTimes[0] > 3000) this.frameTimes.shift();
             const fps = this.frameTimes.length > 1 ? ((this.frameTimes.length - 1) / ((now - this.frameTimes[0]) / 1000)).toFixed(1) : this.fps;
             if (cv.width !== img.naturalWidth || cv.height !== img.naturalHeight) { cv.width = img.naturalWidth; cv.height = img.naturalHeight; }
-            ctx.drawImage(img, 0, 0); this.setPh("", false); this.setHud("on", `LIVE · ${fps} FPS`);
+            ctx.drawImage(img, 0, 0); $("liveCursor").classList.add("hidden");
+            this.setPh("", false); this.setHud("on", `HTTP · ${fps} FPS`);
             setTimeout(next, Math.max(8, (1000 / this.fps) - (performance.now() - t0)));
           };
-          img.onerror = () => { if (!this.active || !this.loopRunning || this.ws) return; if (++err >= 8) this.handleStall("Connection lost"); else setTimeout(next, 400); };
+          img.onerror = () => { if (!this.active || !this.loopRunning || !this.httpActive) return; if (++err >= 8) this.handleStall("Connection lost"); else setTimeout(next, 400); };
           img.src = `${this.baseUrl}/frame.jpg?token=${encodeURIComponent(this.token)}&t=${Date.now()}`;
         };
         next();
       },
       stop(sig = true) {
         AudioListenEngine.stop();
-        const was = this.active; this.active = false; this.loopRunning = false; this.clear(); this.busyDecode = false;
+        const was = this.active; this.active = false; this.loopRunning = false; this.clear();
         $("liveStopBtn").textContent = "Start"; $("liveStopBtn").classList.remove("on");
         this.setHud("idle", "STOPPED"); this.setPh("Stopped. Tap Start to stream.", true);
         if (was && sig && State.ready()) this.writeCtrl(false, false).catch(() => {});
       },
       pushCfg() {
         this.fps = parseInt($("liveFps").value, 10) || 30; this.quality = $("liveQual").value || "med";
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) { try { this.ws.send(JSON.stringify({ fps: this.fps, quality: this.quality })); } catch {} }
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          try { this.ws.send(JSON.stringify({ fps: this.fps, quality: this.quality })); } catch {}
+          return;
+        }
         if (this.active && this.baseUrl && this.token) fetch(`${this.baseUrl}/config?token=${encodeURIComponent(this.token)}&fps=${this.fps}&quality=${encodeURIComponent(this.quality)}&t=${Date.now()}`, { cache:"no-store" }).catch(() => {});
       },
       toggleConsole() {
@@ -1477,8 +1655,16 @@
         $("liveConsoleBtn").classList.toggle("on", this.consoleOpen);
         if (this.consoleOpen) { ConsoleEngine.dockTo("live"); ConsoleEngine.refresh(); ConsoleEngine.ensureAutoPoll(); }
         else ConsoleEngine.dockTo("main");
+        setTimeout(() => this.updateCursor(), 60);
       },
     };
+    window.addEventListener("resize", () => { if (LiveViewEngine.active) LiveViewEngine.updateCursor(); });
+    document.addEventListener("visibilitychange", () => {
+      if (LiveViewEngine.active && LiveViewEngine.ws && LiveViewEngine.ws.readyState === WebSocket.OPEN) {
+        try { LiveViewEngine.ws.send(JSON.stringify({ paused: !!document.hidden })); } catch {}
+        if (!document.hidden) LiveViewEngine.lastFrameAt = Date.now();
+      }
+    });
 
     // ── Mobile-First Drive Engine ────────────────────────────────────────────
     const DriveEngine = {
