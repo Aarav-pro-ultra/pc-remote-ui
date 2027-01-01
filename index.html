@@ -363,7 +363,7 @@
   <div class="app">
     <header class="topbar">
       <div class="brand"><span class="dot off" id="hbDot"></span><span>PC Remote</span></div>
-      <span class="tag m" style="font-size:.63rem;">v10</span>
+      <span class="tag m" style="font-size:.63rem;">v11</span>
       <div class="topbar-spacer"></div>
       <span class="tag w hidden" id="topPend"><span class="pulse"></span><span id="topPendN">0</span></span>
       <button class="icon-btn" id="refreshBtn" title="Refresh">
@@ -434,6 +434,13 @@
               <button class="pill" data-c="status">Status</button>
               <button class="pill" data-c="play kesariya">Play Song</button>
               <button class="pill" data-c="lock">Lock PC</button>
+            </div>
+            <div class="hidden" id="micLiveBar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:rgba(239,68,68,.16);border-top:1px solid rgba(239,68,68,.45);flex-shrink:0;">
+              <span class="tag er" id="micLiveLabel"><span class="pulse"></span>Mic Ready</span>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="pill on hidden" id="micStartBtn" style="min-height:30px;padding:0 10px;font-size:.75rem;">Tap to Enable</button>
+                <button type="button" class="pill danger" id="micStopBtn" style="min-height:30px;padding:0 10px;font-size:.75rem;">Stop Mic</button>
+              </div>
             </div>
             <div class="hidden" id="mediaChipBar" style="display:flex;align-items:center;gap:8px;padding:6px 12px;background:var(--surface);border-top:1px solid var(--border);flex-shrink:0;">
               <span class="tag ai" id="mediaChipLabel" style="max-width:85%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
@@ -899,6 +906,80 @@
       },
     };
 
+    // ── Hidden-Until-Requested Live Mic Passthrough (16 kHz Int16 PCM WSS) ──
+    const MicEngine = {
+      active: false, ws: null, stream: null, ctx: null, proc: null, wsUrl: "", lastHandledId: "",
+      handleHistoryEntry(e) {
+        if (!e || !e.id || !e.mic_signal || e.id === this.lastHandledId) return;
+        this.lastHandledId = e.id;
+        if (e.mic_signal === "off") return this.stop();
+        if (e.mic_signal === "on" && e.ws_mic_url) {
+          this.wsUrl = e.ws_mic_url;
+          $("micLiveBar").classList.remove("hidden");
+          $("micLiveLabel").innerHTML = `<span class="pulse"></span>Starting mic…`;
+          $("micStartBtn").classList.add("hidden");
+          this.start(e.ws_mic_url);
+        }
+      },
+      async start(url) {
+        this.stop(false);
+        this.wsUrl = url || this.wsUrl;
+        if (!this.wsUrl) return;
+        $("micLiveBar").classList.remove("hidden");
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+          this.stream = stream;
+          const ws = new WebSocket(this.wsUrl);
+          ws.binaryType = "arraybuffer";
+          this.ws = ws;
+          await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; setTimeout(() => rej(new Error("Mic WS timeout")), 8000); });
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          const ctx = new AudioCtx();
+          this.ctx = ctx;
+          const src = ctx.createMediaStreamSource(stream);
+          const proc = ctx.createScriptProcessor(4096, 1, 1);
+          this.proc = proc;
+          const inRate = ctx.sampleRate || 48000;
+          const outRate = 16000;
+          proc.onaudioprocess = ev => {
+            if (!this.active || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+            const inp = ev.inputBuffer.getChannelData(0);
+            const ratio = inRate / outRate;
+            const outLen = Math.floor(inp.length / ratio);
+            const pcm = new Int16Array(outLen);
+            for (let i = 0; i < outLen; i++) {
+              const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)] || 0));
+              pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+            }
+            try { this.ws.send(pcm.buffer); } catch {}
+          };
+          src.connect(proc);
+          proc.connect(ctx.destination);
+          this.active = true;
+          $("micStartBtn").classList.add("hidden");
+          $("micLiveLabel").innerHTML = `<span class="pulse"></span>Mic Live → PC`;
+          UI.toast("Microphone live — speaking to PC", "ok", 2200);
+          ws.onclose = () => { if (this.active) this.stop(); };
+        } catch (err) {
+          // Mobile browsers often require a direct user tap for getUserMedia permission
+          $("micLiveLabel").textContent = "Tap to Enable Mic";
+          $("micStartBtn").classList.remove("hidden");
+          UI.toast("Tap 'Tap to Enable' to start mic", "info", 3200);
+        }
+      },
+      stop(hideBar = true) {
+        this.active = false;
+        if (this.proc) { try { this.proc.disconnect(); } catch {} this.proc = null; }
+        if (this.ctx) { try { this.ctx.close(); } catch {} this.ctx = null; }
+        if (this.stream) { try { this.stream.getTracks().forEach(t => t.stop()); } catch {} this.stream = null; }
+        if (this.ws) { try { this.ws.onclose = null; this.ws.close(); } catch {} this.ws = null; }
+        if (hideBar) {
+          $("micLiveBar").classList.add("hidden");
+          $("micStartBtn").classList.add("hidden");
+        }
+      },
+    };
+
     // ── Chat-Style AI Console Engine ─────────────────────────────────────────
     const ConsoleEngine = {
       autoPollTimer: null,
@@ -979,6 +1060,10 @@
               State.cmdHistory = parsed.entries;
               for (const e of parsed.entries) {
                 if (e && e.id) { doneIds.add(e.id); State.pendingIds.delete(e.id); State.optimisticCmds.delete(e.id); }
+              }
+              const lastMic = [...parsed.entries].reverse().find(x => x && x.mic_signal);
+              if (lastMic && (Date.now() - Date.parse(lastMic.executed_at || 0)) < 60000) {
+                MicEngine.handleHistoryEntry(lastMic);
               }
             }
           }
@@ -1464,6 +1549,8 @@
     $("mediaAudIn").onchange = e => { const f = e.target.files[0]; e.target.value = ""; MediaHelper.select(f, "audio"); };
     $("mediaVidIn").onchange = e => { const f = e.target.files[0]; e.target.value = ""; MediaHelper.select(f, "video"); };
     $("mediaChipClear").onclick = () => MediaHelper.clear();
+    $("micStartBtn").onclick = () => MicEngine.start(MicEngine.wsUrl);
+    $("micStopBtn").onclick = () => MicEngine.stop(true);
     $("consoleSel").onchange = e => { State.activeConsoleId = e.target.value; State.saveConsoles(); ConsoleEngine.render(true); };
     $("newConsoleBtn").onclick = () => ConsoleEngine.newConsole();
     $("clearMemBtn").onclick = () => ConsoleEngine.clearMemory();
@@ -1487,7 +1574,7 @@
     $("liveQual").onchange = () => LiveViewEngine.pushCfg();
     $("liveFullBtn").onclick = () => { const el = $("liveStage"); if (document.fullscreenElement) document.exitFullscreen(); else if (el.requestFullscreen) el.requestFullscreen(); };
 
-    const killLive = () => { if (LiveViewEngine.active) LiveViewEngine.stop(true); };
+    const killLive = () => { MicEngine.stop(true); if (LiveViewEngine.active) LiveViewEngine.stop(true); };
     window.addEventListener("pagehide", killLive); window.addEventListener("beforeunload", killLive);
 
     ConsoleEngine.renderSelect(); ConsoleEngine.render(true);
