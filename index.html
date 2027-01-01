@@ -194,11 +194,13 @@
     /* Chat-Style Mobile AI Console */
     .chat-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg); }
     .chat-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px; row-gap: 6px; flex-wrap: wrap;
+      padding: 7px 10px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0;
     }
-    .chat-head-l { display: flex; align-items: center; gap: 7px; min-width: 0; }
-    .chat-head-r { display: flex; align-items: center; gap: 6px; }
+    .chat-head-l { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+    .chat-head-r { display: flex; align-items: center; gap: 5px; }
+    .chat-head .pill { min-height: 32px; padding: 0 10px; font-size: .76rem; }
+    .chat-head .sel { min-height: 32px; padding: 0 7px; font-size: .74rem; max-width: 122px; }
     .chat-scroll {
       flex: 1; min-height: 0; overflow-y: auto; padding: 12px;
       display: flex; flex-direction: column; gap: 10px; -webkit-overflow-scrolling: touch;
@@ -438,6 +440,7 @@
             <div class="chat-head">
               <div class="chat-head-l">
                 <select class="sel" id="consoleSel" aria-label="Console"></select>
+                <select class="sel" id="aiModelSel" aria-label="AI Model" title="Switch AI model (same API key)"></select>
                 <button class="pill danger hidden" id="cancelTaskBtn">Stop</button>
               </div>
               <div class="chat-head-r">
@@ -615,6 +618,7 @@
         <label class="lbl">Private Repo</label><input class="inp" id="cfgRepo" placeholder="pc-sync-vault" />
         <label class="lbl">Branch</label><input class="inp" id="cfgBranch" value="main" />
         <label class="lbl">Fine-Grained PAT</label><input class="inp" id="cfgToken" type="password" placeholder="github_pat_..." />
+        <label class="lbl">AI Model (same API key)</label><select class="sel" id="cfgAiModel" style="width:100%;min-height:42px;"></select>
       </div>
       <div class="mfoot"><button class="btn err" id="wipeCfgBtn">Wipe</button><button class="btn sec" data-x="settingsModal">Cancel</button><button class="btn" id="saveCfgBtn">Connect</button></div>
     </div>
@@ -691,7 +695,16 @@
     const joinWin = (dir, name) => dir.endsWith("\\") ? `${dir}${name}` : `${dir}\\${name}`;
     const mimeOf = n => ({ ".pdf":"application/pdf",".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".gif":"image/gif",".svg":"image/svg+xml",".txt":"text/plain",".md":"text/markdown",".json":"application/json",".html":"text/html",".css":"text/css",".js":"text/javascript",".py":"text/x-python",".csv":"text/csv" }[extOf(n)] || "application/octet-stream");
 
-    const KEYS = { cfg:"pc_remote_sync_cfg_v1", view:"pc_drive_view_mode_v1", sort:"pc_drive_sort_v1", ai:"pc_ai_mode_v1", con:"pc_consoles_v1", activeCon:"pc_active_console_v1" };
+    const KEYS = { cfg:"pc_remote_sync_cfg_v1", view:"pc_drive_view_mode_v1", sort:"pc_drive_sort_v1", ai:"pc_ai_mode_v1", aiModel:"pc_ai_model_v1", con:"pc_consoles_v1", activeCon:"pc_active_console_v1" };
+    const AI_MODELS = [
+      { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash-Lite", short: "3.1 Lite" },
+      { id: "gemma-4-31b-it", label: "Gemma 4 31B", short: "Gemma 4 31B" },
+      { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", short: "3.5 Lite" },
+    ];
+    const DEFAULT_AI_MODEL = "gemini-3.1-flash-lite";
+    const normAiModel = m => AI_MODELS.some(x => x.id === m) ? m : DEFAULT_AI_MODEL;
+    const aiModelLabel = m => (AI_MODELS.find(x => x.id === m) || {}).label || m;
+    const aiModelShort = m => (AI_MODELS.find(x => x.id === m) || {}).short || "";
     const TEXT_EXTS = new Set([".txt",".md",".json",".py",".ps1",".csv",".log",".html",".css",".js",".ts",".xml",".ini",".yml",".yaml",".bat",".sh",".sql",".cfg",".env"]);
     const PDF_EXTS = new Set([".pdf"]);
     const IMG_EXTS = new Set([".png",".jpg",".jpeg",".webp",".gif",".bmp",".svg"]);
@@ -706,6 +719,7 @@
       viewMode: localStorage.getItem(KEYS.view) || "list",
       sortMode: localStorage.getItem(KEYS.sort) || "name-asc",
       aiMode: localStorage.getItem(KEYS.ai) !== "0",
+      aiModel: normAiModel(localStorage.getItem(KEYS.aiModel)),
       consoles: (() => { try { const a = JSON.parse(localStorage.getItem(KEYS.con) || "[]"); if (Array.isArray(a) && a.length) return a; } catch {} return [{ id:"default", name:"Chat 1" }]; })(),
       activeConsoleId: localStorage.getItem(KEYS.activeCon) || "default",
       tree: null, flat: [], pulled: { files:{} }, actions: { queue:[] },
@@ -713,6 +727,7 @@
       curRootIdx: 0, curRelPath: [], search: "",
       shotCache: new Map(), activeBlobUrl: null, driveTimer: null,
       saveCfg(c) { this.cfg = c; localStorage.setItem(KEYS.cfg, JSON.stringify(c)); },
+      saveAiModel(m) { this.aiModel = normAiModel(m); localStorage.setItem(KEYS.aiModel, this.aiModel); },
       saveConsoles() { localStorage.setItem(KEYS.con, JSON.stringify(this.consoles)); localStorage.setItem(KEYS.activeCon, this.activeConsoleId); },
       ready() { return !!(this.cfg && this.cfg.owner && this.cfg.repo && this.cfg.token); },
     };
@@ -1127,8 +1142,10 @@
       },
       renderSelect() {
         $("consoleSel").innerHTML = State.consoles.map(c => `<option value="${esc(c.id)}"${c.id === State.activeConsoleId ? " selected" : ""}>${esc(c.name)}</option>`).join("");
+        $("aiModelSel").innerHTML = AI_MODELS.map(m => `<option value="${esc(m.id)}"${m.id === State.aiModel ? " selected" : ""}>${esc(m.short)}</option>`).join("");
+        $("cfgAiModel").innerHTML = AI_MODELS.map(m => `<option value="${esc(m.id)}"${m.id === State.aiModel ? " selected" : ""}>${esc(m.label)}</option>`).join("");
         $("aiBtn").classList.toggle("on", State.aiMode);
-        $("cmdIn").placeholder = State.aiMode ? "Tell your PC what to do..." : "Direct cmd: screenshot, status...";
+        $("cmdIn").placeholder = State.aiMode ? `Ask ${aiModelShort(State.aiModel)}…` : "Direct cmd: screenshot, status...";
       },
       newConsole() {
         const c = { id: uid("con"), name: `Chat ${State.consoles.length + 1}` };
@@ -1206,7 +1223,7 @@
                 queuedIds.add(q.id);
                 State.pendingIds.add(q.id);
                 if (!State.optimisticCmds.has(q.id)) {
-                  State.optimisticCmds.set(q.id, { id: q.id, session_id: q.session_id || "default", command: q.command || "", status: "pending", sent_at: Date.parse(q.created_at || "") || Date.now(), executed_at: q.created_at || new Date().toISOString() });
+                  State.optimisticCmds.set(q.id, { id: q.id, session_id: q.session_id || "default", command: q.command || "", ai_model: q.ai_model || "", status: "pending", sent_at: Date.parse(q.created_at || "") || Date.now(), executed_at: q.created_at || new Date().toISOString() });
                 }
               }
             }
@@ -1262,10 +1279,11 @@
           const isErr = e.status === "error";
           const isCanc = e.status === "cancelled";
           const elapsed = isPend ? Math.max(0, Math.round((Date.now() - (e.sent_at || Date.parse(e.executed_at || "") || Date.now())) / 1000)) : 0;
-          const badge = isPend ? `<span class="tag w"><span class="pulse"></span>${e.status === "sending" ? "sending" : `running · ${elapsed}s`}</span>`
+          const mShort = aiModelShort(e.ai_model);
+          const badge = isPend ? `<span class="tag w"><span class="pulse"></span>${e.status === "sending" ? "sending" : `running · ${elapsed}s`}${mShort ? ` · ${esc(mShort)}` : ""}</span>`
             : isCanc ? `<span class="tag w">cancelled</span>`
-            : isErr ? `<span class="tag er">error</span>`
-            : (e.ai_source === "gemini" || e.ai_source === "openrouter") ? `<span class="tag ai">✨ AI</span>`
+            : isErr ? `<span class="tag er">error${mShort ? ` · ${esc(mShort)}` : ""}</span>`
+            : (e.ai_source === "gemini" || e.ai_source === "openrouter") ? `<span class="tag ai">✨ ${mShort ? esc(mShort) : "AI"}</span>`
             : `<span class="tag m">done</span>`;
           const stepTxt = (isPend && prog && prog.command_id === e.id && prog.text)
             ? `<div class="step-pill">Step ${esc(prog.step)}/${esc(prog.max_steps)} · ${esc(prog.text)}</div>` : "";
@@ -1314,7 +1332,7 @@
         const id = uid("cli");
         this.inputHist.unshift(cmd); if (this.inputHist.length > 30) this.inputHist.pop(); this.histIdx = -1;
         State.pendingIds.add(id);
-        State.optimisticCmds.set(id, { id, session_id: sessionId, command: label, status: "sending", sent_at: Date.now(), executed_at: new Date().toISOString() });
+        State.optimisticCmds.set(id, { id, session_id: sessionId, command: label, ai_model: aiMode ? State.aiModel : "", status: "sending", sent_at: Date.now(), executed_at: new Date().toISOString() });
         UI.updateBadges(); this.render(true);
         try {
           let extra = {};
@@ -1322,7 +1340,7 @@
             extra = await MediaHelper.uploadPending();
             MediaHelper.clear();
           }
-          await GitHubAPI.queueActions([{ id, type: "custom_cli", command: cmd || label, ai_mode: hasMedia ? true : aiMode, session_id: sessionId, created_at: new Date().toISOString(), ...extra }], `CLI: ${label.slice(0, 50)}`);
+          await GitHubAPI.queueActions([{ id, type: "custom_cli", command: cmd || label, ai_mode: hasMedia ? true : aiMode, ai_model: State.aiModel, session_id: sessionId, created_at: new Date().toISOString(), ...extra }], `CLI: ${label.slice(0, 50)}`);
           const o = State.optimisticCmds.get(id); if (o) o.status = "pending";
           UI.updateBadges(); this.render(true);
           this.ensureAutoPoll();
@@ -1836,6 +1854,9 @@
       ["make a red ALERT popup with Shutdown button", "Custom GUI window"],
       ["screenshot", "Capture PC screen"], ["status", "CPU, RAM, uptime"],
       ["volume 40", "Set PC volume"], ["mute", "Mute audio"], ["lock", "Lock PC"],
+      ["model gemma", "Switch default AI to Gemma 4 31B"],
+      ["model 3.1", "Switch default AI to Gemini 3.1 Flash-Lite"],
+      ["model 3.5", "Switch default AI to Gemini 3.5 Flash-Lite"],
     ];
     $("helpBody").innerHTML = HELP.map(([c, d]) => `<button class="help-ex" data-fill="${esc(c)}"><code>${esc(c)}</code><span>${esc(d)}</span></button>`).join("");
     $("helpBody").querySelectorAll("[data-fill]").forEach(b => b.onclick = () => { $("cmdIn").value = b.dataset.fill; UI.closeModal("helpModal"); $("cmdIn").focus(); });
@@ -1865,9 +1886,9 @@
     };
 
     // Settings
-    const openCfg = () => { $("cfgOwner").value = State.cfg.owner || ""; $("cfgRepo").value = State.cfg.repo || "pc-sync-vault"; $("cfgBranch").value = State.cfg.branch || "main"; $("cfgToken").value = State.cfg.token || ""; UI.openModal("settingsModal"); };
+    const openCfg = () => { $("cfgOwner").value = State.cfg.owner || ""; $("cfgRepo").value = State.cfg.repo || "pc-sync-vault"; $("cfgBranch").value = State.cfg.branch || "main"; $("cfgToken").value = State.cfg.token || ""; $("cfgAiModel").value = State.aiModel; UI.openModal("settingsModal"); };
     $("settingsBtn").onclick = openCfg; $("bnavSettingsBtn").onclick = openCfg;
-    $("saveCfgBtn").onclick = () => { State.saveCfg({ owner: $("cfgOwner").value.trim(), repo: $("cfgRepo").value.trim(), branch: $("cfgBranch").value.trim() || "main", token: $("cfgToken").value.trim() }); UI.closeModal("settingsModal"); DriveEngine.loadAll(true); };
+    $("saveCfgBtn").onclick = () => { State.saveAiModel($("cfgAiModel").value); ConsoleEngine.renderSelect(); State.saveCfg({ owner: $("cfgOwner").value.trim(), repo: $("cfgRepo").value.trim(), branch: $("cfgBranch").value.trim() || "main", token: $("cfgToken").value.trim() }); UI.closeModal("settingsModal"); DriveEngine.loadAll(true); };
     $("wipeCfgBtn").onclick = () => { State.saveCfg({ owner:"", repo:"pc-sync-vault", branch:"main", token:"" }); UI.closeModal("settingsModal"); UI.toast("Cleared", "info"); };
 
     // Console & Ephemeral Media Attach
@@ -1882,6 +1903,8 @@
     $("micStartBtn").onclick = () => MicEngine.start(MicEngine.wsUrl);
     $("micStopBtn").onclick = () => MicEngine.stop(true);
     $("consoleSel").onchange = e => { State.activeConsoleId = e.target.value; State.saveConsoles(); ConsoleEngine.render(true); };
+    $("aiModelSel").onchange = e => { State.saveAiModel(e.target.value); ConsoleEngine.renderSelect(); UI.toast(`AI model: ${aiModelLabel(State.aiModel)}`, "ok", 1800); };
+    $("cfgAiModel").onchange = e => { State.saveAiModel(e.target.value); ConsoleEngine.renderSelect(); };
     $("newConsoleBtn").onclick = () => ConsoleEngine.newConsole();
     $("clearMemBtn").onclick = () => ConsoleEngine.clearMemory();
     $("cancelTaskBtn").onclick = () => ConsoleEngine.cancelCommand([...State.pendingIds][0] || "*");
