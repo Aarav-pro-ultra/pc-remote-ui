@@ -1334,9 +1334,17 @@
           ws.onmessage = ev => {
             if (!this.active || this.ws !== ws || !(ev.data instanceof Blob)) return;
             got = true; clearTimeout(wt);
-            if (this.busyDecode) return; this.busyDecode = true;
+            if (this.busyDecode) { try { ws.send("1"); } catch {} return; }
+            this.busyDecode = true;
             const kb = Math.round(ev.data.size / 1024);
-            createImageBitmap(ev.data).then(bm => { this.busyDecode = false; this.drawBm(bm, kb); }).catch(() => { this.busyDecode = false; });
+            createImageBitmap(ev.data).then(bm => {
+              this.busyDecode = false;
+              this.drawBm(bm, kb);
+              try { if (ws.readyState === WebSocket.OPEN) ws.send("1"); } catch {}
+            }).catch(() => {
+              this.busyDecode = false;
+              try { if (ws.readyState === WebSocket.OPEN) ws.send("1"); } catch {}
+            });
           };
           ws.onerror = () => { clearTimeout(wt); if (!got) fb(); };
           ws.onclose = () => { clearTimeout(wt); if (this.active && this.loopRunning && this.ws === ws) { if (!got) fb(); else setTimeout(() => { if (this.active && this.loopRunning) this.startWs(); }, 600); } };
@@ -1636,7 +1644,7 @@
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
       }).catch(() => {});
     };
-    let ptStart = null, lastTapTs = 0;
+    let ptStart = null, lastTapTs = 0, dragLatched = false, lastMoveSent = 0, holdTimer = null;
     const normCoords = (ev) => {
       const r = $("liveCanvas").getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return null;
@@ -1647,23 +1655,55 @@
     };
     $("liveCanvas").addEventListener("pointerdown", ev => {
       if (!touchEnabled) return;
+      ev.preventDefault();
+      try { $("liveCanvas").setPointerCapture(ev.pointerId); } catch {}
       const c = normCoords(ev); if (!c) return;
+      dragLatched = false;
       ptStart = { ...c, cx: ev.clientX, cy: ev.clientY, ts: Date.now() };
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        if (ptStart && !dragLatched) {
+          dragLatched = true;
+          ptStart.rightDone = true;
+          sendMouse({ action: "right", x: ptStart.x, y: ptStart.y }, ptStart.cx, ptStart.cy);
+        }
+      }, 480);
     });
-    $("liveCanvas").addEventListener("pointerup", ev => {
+    $("liveCanvas").addEventListener("pointermove", ev => {
+      if (!touchEnabled || !ptStart || ptStart.rightDone) return;
+      ev.preventDefault();
+      const c = normCoords(ev); if (!c) return;
+      const dist = Math.hypot(ev.clientX - ptStart.cx, ev.clientY - ptStart.cy);
+      if (!dragLatched && dist > 8) {
+        clearTimeout(holdTimer);
+        dragLatched = true;
+        sendMouse({ action: "down", x: ptStart.x, y: ptStart.y }, ptStart.cx, ptStart.cy);
+        lastMoveSent = Date.now();
+        return;
+      }
+      if (dragLatched && (Date.now() - lastMoveSent) >= 32) {
+        lastMoveSent = Date.now();
+        sendMouse({ action: "move", x: c.x, y: c.y });
+      }
+    });
+    const endTouch = (ev) => {
       if (!touchEnabled || !ptStart) return;
-      const c = normCoords(ev); const st = ptStart; ptStart = null;
-      if (!c) return;
-      const dist = Math.hypot(ev.clientX - st.cx, ev.clientY - st.cy);
-      if (dist > 14) {
-        sendMouse({ action: "drag", x: st.x, y: st.y, end_x: c.x, end_y: c.y, duration: 0.3 }, ev.clientX, ev.clientY);
+      clearTimeout(holdTimer);
+      const st = ptStart; ptStart = null;
+      const c = normCoords(ev) || { x: st.x, y: st.y };
+      if (st.rightDone) { dragLatched = false; return; }
+      if (dragLatched) {
+        dragLatched = false;
+        sendMouse({ action: "up", x: c.x, y: c.y }, ev.clientX, ev.clientY);
       } else {
         const now = Date.now();
         const isDbl = (now - lastTapTs) < 300;
         lastTapTs = now;
         sendMouse({ action: isDbl ? "double" : "click", x: c.x, y: c.y }, ev.clientX, ev.clientY);
       }
-    });
+    };
+    $("liveCanvas").addEventListener("pointerup", endTouch);
+    $("liveCanvas").addEventListener("pointercancel", endTouch);
 
     // Quick Remote Controls grid in Log tab
     if ($("qcGrid")) {
