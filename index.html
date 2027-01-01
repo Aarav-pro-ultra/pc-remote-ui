@@ -1334,16 +1334,14 @@
           ws.onmessage = ev => {
             if (!this.active || this.ws !== ws || !(ev.data instanceof Blob)) return;
             got = true; clearTimeout(wt);
-            if (this.busyDecode) { try { ws.send("1"); } catch {} return; }
+            if (this.busyDecode) return;
             this.busyDecode = true;
             const kb = Math.round(ev.data.size / 1024);
             createImageBitmap(ev.data).then(bm => {
               this.busyDecode = false;
               this.drawBm(bm, kb);
-              try { if (ws.readyState === WebSocket.OPEN) ws.send("1"); } catch {}
             }).catch(() => {
               this.busyDecode = false;
-              try { if (ws.readyState === WebSocket.OPEN) ws.send("1"); } catch {}
             });
           };
           ws.onerror = () => { clearTimeout(wt); if (!got) fb(); };
